@@ -1,0 +1,99 @@
+name: PlatformIO unit tests and build
+
+# Runs the native webhook unit tests (incl. mock HTTP server) on every push to
+# master / release / feature branches and on pull requests, and verifies the
+# ESP32 release build still fits in the memory budget.
+on:
+  push:
+    branches:
+      - master
+      - release/*
+      - feature/*
+  pull_request:
+
+jobs:
+  native-tests:
+    name: Native webhook tests (mock HTTP server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - name: Cache PlatformIO
+        uses: actions/cache@v6
+        with:
+          path: ~/.platformio
+          key: '${{ runner.os }}-pio-native-${{ hashFiles(''**/platformio.ini'') }}'
+          restore-keys: '${{ runner.os }}-pio-native-'
+      - name: Install PlatformIO
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade platformio
+      - name: Run native unit tests
+        id: tests
+        continue-on-error: true
+        run: |
+          pio test -d SmartEVSE-3 -e native -v 2>&1 | tee test.log
+          echo "exit=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+      - name: Surface test errors as annotations
+        run: |
+          # Publish the first error lines as workflow annotations, so the
+          # failure reason is visible without opening the raw logs.
+          grep -E 'Error|error:|FAILED|Traceback|undefined reference' test.log | head -20 | while IFS= read -r line; do
+            echo "::error::${line:0:240}"
+          done || true
+          test "${{ steps.tests.outputs.exit }}" = "0"
+
+  esp32-build:
+    name: ESP32 release build (compile + memory budget)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - name: Cache PlatformIO
+        uses: actions/cache@v6
+        with:
+          path: ~/.platformio
+          key: '${{ runner.os }}-pio-release-${{ hashFiles(''**/platformio.ini'') }}'
+          restore-keys: '${{ runner.os }}-pio-release-'
+      - name: Install PlatformIO
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade platformio
+      - name: Build release firmware
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          PLATFORMIO_BUILD_FLAGS='-DVERSION=\"vwebhook-test\" -DDBG=0' pio run -d SmartEVSE-3 -e release 2>&1 | tee build.log
+      - name: Surface build errors as annotations
+        run: |
+          # Publish the first error lines as workflow annotations, so the
+          # failure reason is visible without opening the raw logs.
+          grep -E 'Error|error:|FAILED|Traceback' build.log | head -20 | while IFS= read -r line; do
+            echo "::error::${line:0:240}"
+          done || true
+          grep -q 'SUCCESS' build.log
+      - name: Check memory budget
+        run: |
+          # Fails when RAM or Flash usage exceeds 99%, so a regression that
+          # pushes the firmware over the memory budget is caught in CI.
+          python3 - <<'EOF'
+          import re, sys
+          log = open('build.log').read()
+          failed = False
+          for metric in ('RAM', 'Flash'):
+              m = re.search(metric + r':\s*\[[^]]*\]\s*([0-9.]+)%', log)
+              if m:
+                  pct = float(m.group(1))
+                  print(f'{metric}: {pct}%')
+                  if pct > 99.0:
+                      print(f'ERROR: {metric} usage exceeds the 99% budget')
+                      failed = True
+          if failed:
+              sys.exit(1)
+          EOF

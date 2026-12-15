@@ -1802,6 +1802,8 @@ static void fn_http_server(struct mg_connection *c, int ev, void *ev_data) {
 #ifndef SENSORBOX_VERSION
             DeleteAllRFID();                                      // All RFID UIDs
 #endif            
+            extern void webhookResetQueue(void);                  // Pending webhook sessions (LittleFS)
+            webhookResetQueue();
             shouldReboot = true;
             mg_http_reply(c, 200, "Content-Type: text/plain\r\n", "Erasing settings, rebooting");
         } else if (mg_http_match_uri(hm, "/") && WIFImode == 2) { // serve AP page to fill in WIFI credentials
@@ -2252,13 +2254,13 @@ bool NetworkConnected(void) {
 static bool servicesStarted = false;
 
 // Start network services (HTTP, MQTT, mDNS, SNTP, RemoteDebug).
-// Safe to call multiple times — the HTTP listeners are (re)tried every call
+// Safe to call multiple times â the HTTP listeners are (re)tried every call
 // (in case an earlier bind failed, e.g. transient socket exhaustion), while
 // the one-time-only steps below are still guarded by servicesStarted.
 static void startNetworkServices(void) {
     mg_log_set(MG_LL_NONE);
 
-    // Start HTTP listeners (bind to 0.0.0.0 — works on all interfaces)
+    // Start HTTP listeners (bind to 0.0.0.0 â works on all interfaces)
     if (!HttpListener80) {
         HttpListener80 = mg_http_listen(&mgr, "http://0.0.0.0:80", fn_http_server, NULL);
         if (!HttpListener80) _LOG_A("ERROR: Failed to start HTTP listener on port 80\n");
