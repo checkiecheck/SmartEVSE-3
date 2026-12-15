@@ -577,6 +577,7 @@ function render() {
     $("webhook-status").innerHTML = '<span class="' + (wen ? "ok" : "err") + '">' + (wen ? "Enabled" : "Disabled") + "</span>" +
       (d.webhook.queue ? " (" + d.webhook.queue + " queued)" : "");
     $("webhook-enable").checked = wen;
+    $("webhook-settings").style.display = wen ? "" : "none";
     if (!$("webhook-details").open) {
       $("webhook-url").value = d.webhook.url || "";
       $("webhook-client-id").value = d.webhook.client_id || "";
@@ -694,8 +695,10 @@ $("ocpp-save").onclick = function () {
     if (ok) { toast("OCPP settings saved"); $("ocpp-details").open = false; poll(); }
   });
 };
-$("webhook-enable").onchange = (e) =>
+$("webhook-enable").onchange = (e) => {
+  $("webhook-settings").style.display = e.target.checked ? "" : "none";
   postSettings(new URLSearchParams({ webhook_update: "1", webhook_enabled: e.target.checked ? 1 : 0 })).then(() => poll());
+};
 $("webhook-save").onclick = function () {
   const p = new URLSearchParams({
     webhook_update: "1",
