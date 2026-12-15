@@ -879,7 +879,7 @@ void SetupMQTTClient() {
     MQTTclient.announce("WiFi RSSI",  "sensor",
         ", \"entity_category\":\"diagnostic\", \"device_class\":\"signal_strength\", \"unit_of_measurement\":\"dBm\", \"state_class\":\"measurement\"");
     MQTTclient.announce("ESP Temp",   "sensor",
-        ", \"entity_category\":\"diagnostic\", \"device_class\":\"temperature\", \"unit_of_measurement\":\"°C\", \"state_class\":\"measurement\"");
+        ", \"entity_category\":\"diagnostic\", \"device_class\":\"temperature\", \"unit_of_measurement\":\"Â°C\", \"state_class\":\"measurement\"");
     MQTTclient.announce("ESP Uptime", "sensor",
         ", \"entity_category\":\"diagnostic\", \"device_class\":\"duration\", \"unit_of_measurement\":\"s\", \"state_class\":\"measurement\", \"entity_registry_enabled_default\":\"False\"");
 
@@ -1297,8 +1297,14 @@ void read_settings() {
         WebhookEnabled = preferences.getUChar("WebhookEnabled", WEBHOOK_ENABLED_DEFAULT);
         strncpy(WebhookUrl, preferences.getString("WebhookUrl", "").c_str(), sizeof(WebhookUrl) - 1);
         WebhookUrl[sizeof(WebhookUrl) - 1] = '\0';
-        strncpy(WebhookToken, preferences.getString("WebhookToken", "").c_str(), sizeof(WebhookToken) - 1);
-        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
+        strncpy(WebhookClientId, preferences.getString("WebhookClientId", "").c_str(), sizeof(WebhookClientId) - 1);
+        WebhookClientId[sizeof(WebhookClientId) - 1] = '\0';
+        strncpy(WebhookClientSecret, preferences.getString("WebhookClientSecret", "").c_str(), sizeof(WebhookClientSecret) - 1);
+        WebhookClientSecret[sizeof(WebhookClientSecret) - 1] = '\0';
+        strncpy(WebhookCustomerRef, preferences.getString("WebhookCustomerRef", "").c_str(), sizeof(WebhookCustomerRef) - 1);
+        WebhookCustomerRef[sizeof(WebhookCustomerRef) - 1] = '\0';
+        strncpy(WebhookChargerId, preferences.getString("WebhookChargerId", "").c_str(), sizeof(WebhookChargerId) - 1);
+        WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
 
         preferences.end();                                  
 
@@ -1378,7 +1384,10 @@ void write_settings(void) {
     PREFS_PUT_UCHAR_IF_CHANGED("OcppMode", OcppMode);
     PREFS_PUT_UCHAR_IF_CHANGED("WebhookEnabled", WebhookEnabled);
     PREFS_PUT_STRING_IF_CHANGED("WebhookUrl", WebhookUrl);
-    PREFS_PUT_STRING_IF_CHANGED("WebhookToken", WebhookToken);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookClientId", WebhookClientId);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookClientSecret", WebhookClientSecret);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookCustomerRef", WebhookCustomerRef);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookChargerId", WebhookChargerId);
 
     _LOG_I("settings saved\n");
 
@@ -1696,7 +1705,10 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         }
         doc["webhook"]["enabled"] = (bool)WebhookEnabled;
         doc["webhook"]["url"] = WebhookUrl;
-        doc["webhook"]["token_set"] = WebhookToken[0] != '\0';
+        doc["webhook"]["client_id"] = WebhookClientId;
+        doc["webhook"]["secret_set"] = WebhookClientSecret[0] != '\0';
+        doc["webhook"]["customer_ref"] = WebhookCustomerRef;
+        doc["webhook"]["charger_id"] = WebhookChargerId;
         doc["webhook"]["queue"] = (unsigned)webhookQueued();
 
 
@@ -2123,15 +2135,54 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                     }
                 }
 
-                if(request->hasParam("webhook_token")) {
-                    String token = request->getParam("webhook_token")->value();
-                    if (token.length() < sizeof(WebhookToken)) {
-                        strncpy(WebhookToken, token.c_str(), sizeof(WebhookToken));
-                        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
-                        shadowPrefs.markString("WebhookToken", &WebhookToken);
-                        doc["webhook_token_set"] = (bool)(WebhookToken[0] != '\0');
+                if(request->hasParam("webhook_client_id")) {
+                    String client_id = request->getParam("webhook_client_id")->value();
+                    client_id.trim();
+                    if (client_id.length() < sizeof(WebhookClientId)) {
+                        strncpy(WebhookClientId, client_id.c_str(), sizeof(WebhookClientId));
+                        WebhookClientId[sizeof(WebhookClientId) - 1] = '\0';
+                        shadowPrefs.markString("WebhookClientId", &WebhookClientId);
+                        doc["webhook_client_id"] = WebhookClientId;
                     } else {
-                        doc["webhook_token"] = "Token too long (max 128 chars)";
+                        doc["webhook_client_id"] = "Client ID too long (max 96 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_client_secret")) {
+                    String client_secret = request->getParam("webhook_client_secret")->value();
+                    if (client_secret.length() < sizeof(WebhookClientSecret)) {
+                        strncpy(WebhookClientSecret, client_secret.c_str(), sizeof(WebhookClientSecret));
+                        WebhookClientSecret[sizeof(WebhookClientSecret) - 1] = '\0';
+                        shadowPrefs.markString("WebhookClientSecret", &WebhookClientSecret);
+                        doc["webhook_secret_set"] = (bool)(WebhookClientSecret[0] != '\0');
+                    } else {
+                        doc["webhook_client_secret"] = "Client secret too long (max 128 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_customer_ref")) {
+                    String ref = request->getParam("webhook_customer_ref")->value();
+                    ref.trim();
+                    if (ref.length() < sizeof(WebhookCustomerRef)) {
+                        strncpy(WebhookCustomerRef, ref.c_str(), sizeof(WebhookCustomerRef));
+                        WebhookCustomerRef[sizeof(WebhookCustomerRef) - 1] = '\0';
+                        shadowPrefs.markString("WebhookCustomerRef", &WebhookCustomerRef);
+                        doc["webhook_customer_ref"] = WebhookCustomerRef;
+                    } else {
+                        doc["webhook_customer_ref"] = "Partner customer ref too long (max 64 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_charger_id")) {
+                    String charger = request->getParam("webhook_charger_id")->value();
+                    charger.trim();
+                    if (charger.length() < sizeof(WebhookChargerId)) {
+                        strncpy(WebhookChargerId, charger.c_str(), sizeof(WebhookChargerId));
+                        WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
+                        shadowPrefs.markString("WebhookChargerId", &WebhookChargerId);
+                        doc["webhook_charger_id"] = WebhookChargerId;
+                    } else {
+                        doc["webhook_charger_id"] = "External charger ID too long (max 64 chars)";
                     }
                 }
             }
@@ -3102,7 +3153,7 @@ void setup() {
     pinMode(PIN_SSR2, OUTPUT);              // SSR2 output
     pinMode(PIN_RCM_FAULT, INPUT_PULLUP);   
 
-    // LCD pins (14, 25, 26, 33) are NOT configured yet — they are shared with
+    // LCD pins (14, 25, 26, 33) are NOT configured yet â they are shared with
     // the CH390D Ethernet add-on board. Probe for CH390D first, then set up
     // the appropriate SPI device (Ethernet or LCD).
     pinMode(PIN_LCD_RST, INPUT);           // LCD reset now INT pin
@@ -3135,7 +3186,7 @@ void setup() {
     _LOG_A("SmartEVSE v3 powerup\n");
 
     // Probe for CH390D Ethernet add-on board.
-    // Must run before any LCD pin setup — the shared SPI pins (14, 25, 26, 33)
+    // Must run before any LCD pin setup â the shared SPI pins (14, 25, 26, 33)
     // must be free for the IDF SPI driver to claim via the GPIO matrix.
     if (ch390_detect()) {
         _LOG_A("CH390D Ethernet detected\n");
@@ -3143,7 +3194,7 @@ void setup() {
         // Ethernet+LCD board has a CH32V003 that controlls A0/RST/backlight/buttons
         etherlcd_init();
     } else {
-        // No Ethernet add-on — configure shared pins for LCD use
+        // No Ethernet add-on â configure shared pins for LCD use
         pinMode(PIN_LCD_RST, OUTPUT);           // LCD reset (GPIO 5)
         pinMode(PIN_LCD_LED, OUTPUT);           // LCD backlight (GPIO 14)
         digitalWrite(PIN_LCD_LED, HIGH);        // LCD Backlight ON

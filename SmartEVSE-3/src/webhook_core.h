@@ -4,7 +4,7 @@
 ;    webhook_core.h - portable core of the post-session webhook push API
 ;
 ;    This file has NO Arduino/ESP32 dependencies so it can be unit tested in
-;    the PlatformIO `native` environment (see test/webhook/).
+;    the PlatformIO `native` environment (see test/test_webhook/).
 ;    The ESP32 glue lives in webhook.h / webhook.cpp.
 ;
 ;    Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -40,7 +40,9 @@
 
 #define WEBHOOK_ID_MAX      48
 #define WEBHOOK_URL_MAX     192
-#define WEBHOOK_TOKEN_MAX   128
+#define WEBHOOK_CLIENT_ID_MAX     96
+#define WEBHOOK_CLIENT_SECRET_MAX 128
+#define WEBHOOK_REF_MAX     64
 
 // Exponential backoff: first retry after 30 s, doubling per attempt, capped at 1 hour
 #define WEBHOOK_BACKOFF_BASE_S   30u
@@ -57,10 +59,18 @@ struct WebhookSession {
     uint32_t next_retry;                   // epoch seconds after which a retry is allowed
 };
 
+// Partner API identity, configured once via the web UI (see webhook.h for the
+// backing globals). partner_customer_ref identifies the customer this charger
+// belongs to; external_charger_id identifies the charger itself.
+struct WebhookPartnerCfg {
+    char partner_customer_ref[WEBHOOK_REF_MAX];
+    char external_charger_id[WEBHOOK_REF_MAX];
+};
+
 // Classification of an HTTP delivery attempt.
 enum WebhookResult {
-    WEBHOOK_RESULT_ACK = 0,   // 200/201/409: delivered, remove from queue
-    WEBHOOK_RESULT_RETRY,      // 5xx/timeout/connection error: keep, backoff, same session_id
+    WEBHOOK_RESULT_ACK = 0,   // 200/201/202/409: delivered, remove from queue
+    WEBHOOK_RESULT_RETRY,      // 401/403/5xx/timeout/connection error: keep, backoff, same session_id
     WEBHOOK_RESULT_DROP        // other 4xx (permanent client error): remove from queue
 };
 
@@ -84,8 +94,8 @@ class WebhookCore {
 
     // Delivery side
     bool peekDue(uint32_t now_epoch, WebhookSession *out) const; // oldest record if due
-    void ack(uint32_t now_epoch);      // delivered (200/201/409): remove from queue
-    void nack(uint32_t now_epoch);    // temporary failure (5xx/timeout): backoff, keep session_id
+    void ack(uint32_t now_epoch);      // delivered (200/201/202/409): remove from queue
+    void nack(uint32_t now_epoch);    // temporary failure (401/403/5xx/timeout): backoff, keep session_id
     void drop(void);                   // permanent failure (other 4xx): remove from queue
     void clear(void);                  // empty the queue (erasesettings), keeps id counter
 
@@ -116,16 +126,29 @@ class WebhookCore {
 };
 
 // Classify an HTTP status code (0 or negative for timeout/connection error).
+// 200/201/202/409 count as delivered (202 = accepted by the batch ingestion,
+// 409 = session already exists at the receiver).
 WebhookResult webhook_classify_response(int http_code);
 
 // Backoff delay in seconds for the given attempt number (1 = first retry).
 uint32_t webhook_backoff_seconds(uint8_t attempts);
 
-// Isolated JSON payload contract: the ONLY place where the payload schema is
-// defined. Adapt this single function when an external API spec requires a
-// different schema.
+// Format an epoch value as an ISO 8601 UTC timestamp ("2026-05-01T08:00:00Z").
+// Returns the number of bytes written (excluding NUL), or the number of bytes
+// needed (including NUL) when buf is NULL or too small (21 bytes are enough).
+size_t webhook_format_iso8601(char *buf, size_t buf_len, uint32_t epoch);
+
+// Isolated JSON payload contract: the ONLY place where the partner API schema
+// is defined. One completed session is pushed as a single-element batch to
+// POST /api/partner/v1/sessions:batchPush. The session_id doubles as
+// idempotency_key and request_id so retries with the same session_id are
+// deduplicated by the receiver.
 // Returns the number of bytes written (excluding NUL), or the number of bytes
 // needed (including NUL) when buf is NULL or too small.
-size_t buildWebhookPayload(char *buf, size_t buf_len, const WebhookSession *session, const char *evse_serial);
+size_t buildWebhookPayload(char *buf, size_t buf_len, const WebhookSession *session, const WebhookPartnerCfg *partner);
+
+// Isolated contract for the OAuth2 client_credentials token request body
+// (POST /api/partner/v1/token). Same return semantics as buildWebhookPayload.
+size_t buildWebhookTokenRequest(char *buf, size_t buf_len, const char *client_id, const char *client_secret);
 
 #endif

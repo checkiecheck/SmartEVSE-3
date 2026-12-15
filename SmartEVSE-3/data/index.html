@@ -245,19 +245,26 @@
         <details id="webhook-details">
           <summary style="cursor:pointer;font-size:13px;color:var(--fg2);margin-bottom:8px">Edit settings</summary>
           <div class="fields" style="align-items:center">
-            <label class="switch" title="Push a JSON payload to your own API once per completed charging session (plug-to-plug)">
+            <label class="switch" title="Push completed charging sessions (plug-to-plug) to a partner API via an OAuth2 client credentials flow">
               <input type="checkbox" id="webhook-enable">
               <span class="track"><span class="knob"></span></span>
             Enable webhook</label>
           </div>
           <div id="webhook-settings" style="margin-top:10px">
             <div class="fields" style="align-items:flex-end">
-              <label class="f" style="flex:1;min-width:220px" title="URL of your API endpoint; one HTTP POST per completed charging session">URL
-                <input type="url" id="webhook-url" placeholder="https://example.com/api/chargingsession">
+              <label class="f" style="flex:1;min-width:220px" title="Base URL of the partner API; the token and session endpoints are appended automatically">API base URL
+                <input type="url" id="webhook-url" placeholder="https://api.example.com">
               </label>
             </div>
             <div class="fields" style="margin-top:8px;align-items:flex-end">
-              <label class="f" style="flex:1;min-width:220px" title="Optional bearer token, sent as 'Authorization: Bearer <token>' header">Token (optional)<input type="password" id="webhook-token" autocomplete="new-password" placeholder="unchanged"></label>
+              <label class="f" style="flex:1;min-width:220px" title="OAuth2 client_id, used for the client credentials token request">Client ID<input type="text" id="webhook-client-id" autocomplete="off"></label>
+            </div>
+            <div class="fields" style="margin-top:8px;align-items:flex-end">
+              <label class="f" style="flex:1;min-width:220px" title="OAuth2 client_secret; used only by this EVSE to fetch a bearer token">Client secret<input type="password" id="webhook-client-secret" autocomplete="new-password" placeholder="unchanged"></label>
+            </div>
+            <div class="fields" style="margin-top:8px;align-items:flex-end">
+              <label class="f" style="flex:1;min-width:220px" title="partner_customer_ref: the customer this charger belongs to">Partner customer ref<input type="text" id="webhook-customer-ref" autocomplete="off"></label>
+              <label class="f" style="flex:1;min-width:220px" title="external_charger_id; leave empty for SE-&lt;EVSE serial&gt;">External charger ID<input type="text" id="webhook-charger-id" autocomplete="off" placeholder="SE-1234"></label>
             </div>
             <div class="actions" style="margin-top:10px"><button class="btn pri" id="webhook-save">Save Webhook</button></div>
           </div>
@@ -572,7 +579,10 @@ function render() {
     $("webhook-enable").checked = wen;
     if (!$("webhook-details").open) {
       $("webhook-url").value = d.webhook.url || "";
-      $("webhook-token").placeholder = d.webhook.token_set ? "unchanged" : "";
+      $("webhook-client-id").value = d.webhook.client_id || "";
+      $("webhook-client-secret").placeholder = d.webhook.secret_set ? "unchanged" : "";
+      $("webhook-customer-ref").value = d.webhook.customer_ref || "";
+      $("webhook-charger-id").value = d.webhook.charger_id || "";
     }
   }
 
@@ -690,12 +700,15 @@ $("webhook-save").onclick = function () {
   const p = new URLSearchParams({
     webhook_update: "1",
     webhook_url: $("webhook-url").value,
+    webhook_client_id: $("webhook-client-id").value,
+    webhook_customer_ref: $("webhook-customer-ref").value,
+    webhook_charger_id: $("webhook-charger-id").value,
     webhook_enabled: $("webhook-enable").checked ? "1" : "0"
   });
-  const tok = $("webhook-token").value;
-  if (tok) p.set("webhook_token", tok); // empty = unchanged
+  const sec = $("webhook-client-secret").value;
+  if (sec) p.set("webhook_client_secret", sec); // empty = unchanged
   postSettings(p).then((ok) => {
-    if (ok) { toast("Webhook settings saved"); $("webhook-details").open = false; $("webhook-token").value = ""; poll(); }
+    if (ok) { toast("Webhook settings saved"); $("webhook-details").open = false; $("webhook-client-secret").value = ""; poll(); }
   });
 };
 

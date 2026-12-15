@@ -1,103 +1,114 @@
-# Webhook push API
+# Webhook push API (partner sessie-push)
 
-The SmartEVSE-3 firmware can push one HTTP POST to your own API endpoint for
-every **completed charging session**. The feature is **disabled by default**.
+De SmartEVSE-3 kan afgeronde laadsessies automatisch pushen naar een partner API.
+De feature staat standaard **uit** (`webhook_enabled`, default 0) en wordt via de
+webinterface geconfigureerd. Dit document beschrijft de flow, de instellingen en
+het gedrag bij fouten.
 
-## Configuration
+## Waarom deze feature
 
-| Setting | Key (`/settings` API) | NVS key | Default |
-|---|---|---|---|
-| Enable/disable | `webhook_enabled` (0/1) | `WebhookEnabled` | `0` (disabled) |
-| Endpoint URL | `webhook_url` (http:// or https://) | `WebhookUrl` | empty |
-| Bearer token | `webhook_token` (optional) | `WebhookToken` | empty |
+Handmatig uitlezen of polingen zijn niet nodig: de EVSE weet zelf wanneer een
+laadsessie compleet is (plug eruit). Omdat het patroon van OCPP in de firmware
+al bestaat (transacties met meterStart/meterStop, gestart/gestopt rond de
+connect-status van de pilot), volgt de webhook-implementatie datzelfde patroon:
 
-Configured via the web UI (Settings page, *Webhook* section) or the REST API:
+- Sessiegrens: plug-to-plug. De sessie start bij het insteken (pilot wordt
+  actief) en eindigt bij het uithalen (pilot = 12 V / niet verbonden).
+  Tussenliggende pauzes (zonnepauzes, vertraagde start, B1/PAUSE) splitten de
+  sessie niet.
+- meterStart/meterStop: `EVMeter.Import_active_energy` in Wh, precies zoals de
+  firmware dat ook voor OCPP-transacties gebruikt.
+- Tijden: epoch-seconden, alleen gesynchroniseerd via NTP (`LocalTimeSet`),
+  geformatteerd als ISO 8601 UTC in de payload.
 
-```sh
-curl -X POST "http://smartevse-xxxx.lan/settings?webhook_update=1&webhook_enabled=1&webhook_url=https://example.com/api/chargingsession&webhook_token=secret"
+## Authenticatie: OAuth2 client credentials
+
+De partner API gebruikt een OAuth2-flow, geen statisch bearer-token:
+
+```
+POST {webhook_url}/api/partner/v1/token
+Content-Type: application/json
+
+{"grant_type":"client_credentials","client_id":"...","client_secret":"..."}
 ```
 
-An empty `webhook_token` in the web UI leaves the stored token unchanged; send
-`webhook_token=` (empty) via curl to clear it.
+Antwoord: `{"access_token":"...","token_type":"Bearer","expires_in":3600,...}`.
 
-## Session boundary (plug-to-plug)
+De EVSE cachet het token in RAM (niet persistent), haalt 60 s voor het einde van
+de geldigheid een nieuw token en vernieuwt ook na een 401/403. Na een herstart
+wordt dus altijd opnieuw geauthenticeerd. Het client secret wordt uitsluitend
+server-to-server gebruikt: alleen de EVSE praat direct met de token-endpoint.
 
-* Registration **starts at plug-in**: `meterStart` + `start_time` are captured
-  when the control pilot leaves 12 V (State A -> B).
-* The session **ends at unplug**: `meterStop` + `end_time` are captured when the
-  plug is removed from the vehicle (back to State A).
-* **Intermediate pauses do not split the session.** Solar charging interruptions,
-  deferred/delayed start, PAUSE/OFF access states and B1 stops all keep the EV
-  connected, so they are part of the same session. This matches the OCPP
-  transaction semantics already used by the firmware (MicroOcpp
-  `setMeterStart()` / `setMeterStop()` on `EVMeter.Import_active_energy`).
+## Sessies pushen
 
-## 0 kWh filter
+```
+POST {webhook_url}/api/partner/v1/sessions:batchPush
+Authorization: Bearer <token>
+Content-Type: application/json
+Idempotency-Key: <session_id>
+X-Request-ID: <session_id>
 
-Sessions in which no energy was delivered (`meterStop <= meterStart`) are
-ignored and never queued or pushed. Without a configured EV meter the
-`Import_active_energy` stays 0, so no sessions are pushed either.
-
-## Payload
-
-The payload schema is isolated in a single function,
-`buildWebhookPayload()` in `src/webhook_core.cpp`. Adapt that one function when
-your API spec requires a different schema.
-
-```json
 {
-  "session_id": "SE-123456-1700000000-1",
-  "evse_serial": "123456",
-  "meterStart": 1000,
-  "meterStop": 2500,
-  "energy_wh": 1500,
-  "start_time": 1700000000,
-  "end_time": 1700003600,
-  "duration_s": 3600
+  "idempotency_key": "<session_id>",
+  "request_id": "<session_id>",
+  "sessions": [{
+    "partner_customer_ref": "<partner_customer_ref>",
+    "external_charger_id": "<external_charger_id>",
+    "external_session_id": "<session_id>",
+    "session_start": "2026-05-01T08:00:00Z",
+    "session_end": "2026-05-01T10:30:00Z",
+    "kwh": 18.420,
+    "meter_start_wh": 10000,
+    "meter_end_wh": 28420
+  }]
 }
 ```
 
-* `session_id` is stable across retries (`<prefix>-<start_time>-<counter>`),
-  so the receiving API can deduplicate.
-* `meterStart`/`meterStop` follow OCPP camelCase and are expressed in **Wh**
-  (the firmware's `EVMeter.Import_active_energy`, the same source OCPP uses).
-* `start_time`/`end_time` are epoch seconds.
+- `session_id` heeft de vorm `SE-<EVSE-serienummer>-<start_time>-<counter>` en
+  is stabiel over alle retry-pogingen heen. Daardoor kan de ontvangende API
+  duplicaten dedupliceren (idempotency_key = request_id = session_id).
+- `kwh` is het meterdelta in kWh (meterStop - meterStart), met 3 decimalen.
+- `external_charger_id` is configureerbaar; leeg betekent fallback op
+  `SE-<EVSE-serienummer>`.
+- Sessies met 0 kWh (meterStop <= meterStart) worden niet gepusht.
 
-The POST is sent with `Content-Type: application/json` and, when a token is
-configured, `Authorization: Bearer <token>`.
+**Succes = HTTP 202** (batch geaccepteerd). 200/201/409 worden ook als succes
+geclassificeerd (409 = sessie bestaat al bij de ontvanger).
 
-## Delivery guarantees
+## Instellingen (web UI / settings API)
 
-* Completed sessions are written to **LittleFS** (`/webhook_queue.txt`)
-  immediately, so they survive a reboot or network outage (ring buffer with a
-  capacity of 10; when full the oldest record is dropped).
-* A record is removed from the queue after an HTTP **200, 201 or 409** response.
-  409 counts as delivered because it usually means "session already exists".
-* On **5xx, timeout or connection failure** the record stays queued and is
-  retried with **exponential backoff** (30 s, 60 s, 120 s, ... capped at 1 h),
-  with the **same `session_id`**.
-* Other 4xx errors (400, 401, 404) are permanent client errors: the record is
-  dropped instead of retried endlessly.
-* The HTTP POST runs in its own FreeRTOS task (`WebhookTx`); session tracking
-  runs in the non time-critical 1 Hz section of `loop()`. The time-critical
-  load balancing loops (Timer10ms/Timer1S) are never blocked.
-* `/erasesettings` also clears the pending webhook queue.
+| Instelling | Max | Betekenis |
+| --- | --- | --- |
+| `webhook_enabled` | 0/1 | feature aan/uit, default 0 (uit) |
+| `webhook_url` | 192 | base URL van de partner API, bijv. `https://api.example.com` |
+| `webhook_client_id` | 96 | OAuth2 client_id |
+| `webhook_client_secret` | 128 | OAuth2 client_secret (niet uitleesbaar; alleen "set"-status) |
+| `webhook_customer_ref` | 64 | `partner_customer_ref`: de klant waar deze lader bij hoort |
+| `webhook_charger_id` | 64 | `external_charger_id`; leeg = `SE-<EVSE-serienummer>` |
+
+In de webinterface vult een leeg secret-veld "unchanged" in: het bestaande
+secret blijft dan staan. De statuspagina toont `secret_set` (true/false) in plaats
+van het secret zelf.
+
+## Foutafhandeling en persistentie
+
+- Elke afgeronde sessie wordt direct weggeschreven naar LittleFS
+  (`/webhook_queue.txt`, max 10 sessies). Bij een volle queue valt de oudste
+  sessie weg. De queue overleeft reboot, WiFi-uitval en stroomuitval.
+- HTTP 200/201/202/409: record verwijderd uit de queue.
+- 401/403: cached token laten vallen, eenmalig opnieuw authenticeren en
+  opnieuw proberen. Blijft het fout, dan geldt de backoff hieronder.
+- 5xx/timeout/connectiefout: record blijft in de queue, exponentiele backoff
+  (30 s, 60 s, 120 s, ... max 1 uur), met dezelfde `session_id`.
+- Andere 4xx (400, 404, ...): permanent, record wordt verwijderd.
+- `/erasesettings` leegt ook de webhook-queue.
+
+De HTTP-verwerking draait in een eigen FreeRTOS-taak, buiten de
+tijd-kritische lussen (Timer10ms/Timer1S): de laadregeling merkt er niets van.
 
 ## Tests
 
-```sh
-pio test -d SmartEVSE-3 -e native -v
-```
-
-The PlatformIO `native` environment compiles `src/webhook_core.cpp` on the host
-and runs the Unity tests in `test/webhook/` against a mock HTTP server
-(POSIX sockets). Covered scenarios:
-
-1. Regular plug-to-plug session including intermediate pauses (yields 1 session)
-2. 0 kWh session on plug/unplug without charging (ignored)
-3. Queue persistence across a simulated restart; full ring buffer drops the oldest
-4. HTTP 200/201/409 (dequeue) vs. 5xx/timeout (backoff retry with identical `session_id`)
-5. Safe defaults (`disabled`) and the isolated payload contract
-
-GitHub Actions runs these tests plus a release build with a memory budget check
-on every push/PR (`.github/workflows/pio-test.yaml`).
+De portable core (`src/webhook_core.*`) heeft geen Arduino-afhankelijkheden en
+is unit-getest in de PlatformIO `native`-omgeving (`test/test_webhook/`, Unity).
+De GitHub Actions workflow `.github/workflows/pio-test.yaml` draait deze tests
+plus een ESP32 release-build met geheugenbudget-check op elke push.

@@ -23,6 +23,7 @@
  */
 
 #include <stdio.h>
+#include <time.h>
 #include "webhook_core.h"
 
 void WebhookCore::reset(void) {
@@ -94,7 +95,7 @@ bool WebhookCore::peekDue(uint32_t now_epoch, WebhookSession *out) const {
 }
 
 void WebhookCore::ack(uint32_t /*now_epoch*/) {
-    // Delivered (HTTP 200/201/409): remove the record from the queue.
+    // Delivered (HTTP 200/201/202/409): remove the record from the queue.
     drop();
 }
 
@@ -106,7 +107,7 @@ void WebhookCore::drop(void) {
 
 void WebhookCore::nack(uint32_t now_epoch) {
     if (count_ == 0) return;
-    // Temporary failure (5xx/timeout): retry with exponential backoff,
+    // Temporary failure (401/403/5xx/timeout): retry with exponential backoff,
     // keeping the SAME session_id so the receiver can deduplicate.
     queue_[0].attempts++;
     queue_[0].next_retry = now_epoch + webhook_backoff_seconds(queue_[0].attempts);
@@ -126,10 +127,10 @@ size_t WebhookCore::serialize(char *buf, size_t buf_len) const {
     for (size_t i = 0; i < count_; i++) {
         const WebhookSession &s = queue_[i];
         need += (size_t)snprintf(NULL, 0, "%s|%ld|%ld|%lu|%lu|%u|%lu\n",
-                                 s.session_id,
-                                 (long)s.meter_start_wh, (long)s.meter_stop_wh,
-                                 (unsigned long)s.start_time, (unsigned long)s.end_time,
-                                 (unsigned)s.attempts, (unsigned long)s.next_retry);
+                           s.session_id,
+                           (long)s.meter_start_wh, (long)s.meter_stop_wh,
+                           (unsigned long)s.start_time, (unsigned long)s.end_time,
+                           (unsigned)s.attempts, (unsigned long)s.next_retry);
     }
     need += 1;   // terminating NUL
 
@@ -140,10 +141,10 @@ size_t WebhookCore::serialize(char *buf, size_t buf_len) const {
     for (size_t i = 0; i < count_; i++) {
         const WebhookSession &s = queue_[i];
         p += sprintf(p, "%s|%ld|%ld|%lu|%lu|%u|%lu\n",
-                     s.session_id,
-                     (long)s.meter_start_wh, (long)s.meter_stop_wh,
-                     (unsigned long)s.start_time, (unsigned long)s.end_time,
-                     (unsigned)s.attempts, (unsigned long)s.next_retry);
+                   s.session_id,
+                   (long)s.meter_start_wh, (long)s.meter_stop_wh,
+                   (unsigned long)s.start_time, (unsigned long)s.end_time,
+                   (unsigned)s.attempts, (unsigned long)s.next_retry);
     }
     *p = '\0';
     return (size_t)(p - buf);
@@ -195,10 +196,14 @@ size_t WebhookCore::deserialize(const char *buf) {
 }
 
 WebhookResult webhook_classify_response(int http_code) {
-    if (http_code == 200 || http_code == 201 || http_code == 409) return WEBHOOK_RESULT_ACK;
+    // 200/201/202: delivered. 409: the receiver already has this
+    // external_session_id, which also counts as delivered.
+    if (http_code == 200 || http_code == 201 || http_code == 202 || http_code == 409) return WEBHOOK_RESULT_ACK;
     // 0 or negative: HTTPClient reports -1 for timeout/connection errors
     if (http_code <= 0 || http_code >= 500) return WEBHOOK_RESULT_RETRY;
-    // Other client errors (400, 401, 404, ...) are permanent: retrying will not help
+    // 401/403: token expired or revoked: refresh the OAuth token and retry
+    if (http_code == 401 || http_code == 403) return WEBHOOK_RESULT_RETRY;
+    // Other client errors (400, 404, ...) are permanent: retrying will not help
     return WEBHOOK_RESULT_DROP;
 }
 
@@ -215,37 +220,84 @@ uint32_t webhook_backoff_seconds(uint8_t attempts) {
     return delay;
 }
 
-size_t buildWebhookPayload(char *buf, size_t buf_len, const WebhookSession *s, const char *evse_serial) {
+size_t webhook_format_iso8601(char *buf, size_t buf_len, uint32_t epoch) {
+    if (!buf || buf_len < 21) return 21;
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (gmtime_r(&t, &tmv) == NULL) {
+        buf[0] = '\0';
+        return 0;
+    }
+    size_t n = strftime(buf, buf_len, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    return n ? n : 0;
+}
+
+size_t buildWebhookPayload(char *buf, size_t buf_len, const WebhookSession *session, const WebhookPartnerCfg *partner) {
     // Isolated payload contract (see also docs/webhook.md):
-    //   session_id           stable id, identical across retries
-    //   meterStart/meterStop EVMeter import energy in Wh at plug-in / unplug (OCPP-style camelCase)
-    //   start_time/end_time  epoch seconds at plug-in / unplug
-    //   energy_wh            delivered energy (meterStop - meterStart)
-    //   duration_s           end_time - start_time
-    char body[512];
+    //   POST /api/partner/v1/sessions:batchPush
+    //   {
+    //     "idempotency_key": "<session_id>",       <- stable across retries
+    //     "request_id": "<session_id>",
+    //     "sessions": [{
+    //       "partner_customer_ref": "<cfg>",       <- configured customer of this charger
+    //       "external_charger_id": "<cfg>",        <- configured charger identity
+    //       "external_session_id": "<session_id>",
+    //       "session_start": "2026-05-01T08:00:00Z",<- ISO 8601 UTC
+    //       "session_end":   "2026-05-01T10:30:00Z",
+    //       "kwh": 18.42,                          <- meter delta in kWh
+    //       "meter_start_wh": 10000,               <- EVMeter.Import_active_energy (Wh)
+    //       "meter_end_wh": 28420
+    //     }]
+    //   }
+    if (!session) return 0;
+
+    char start_iso[24], end_iso[24];
+    if (webhook_format_iso8601(start_iso, sizeof(start_iso), session->start_time) == 0) return 0;
+    if (webhook_format_iso8601(end_iso, sizeof(end_iso), session->end_time) == 0) return 0;
+
+    const char *customer_ref = partner ? partner->partner_customer_ref : "";
+    const char *charger_id  = partner ? partner->external_charger_id : "";
+
+    double kwh = (double)(session->meter_stop_wh - session->meter_start_wh) / 1000.0;
+
+    char body[640];
     int n = snprintf(body, sizeof(body),
         "{"
-        "\"session_id\":\"%s\","
-        "\"evse_serial\":\"%s\","
-        "\"meterStart\":%ld,"
-        "\"meterStop\":%ld,"
-        "\"energy_wh\":%ld,"
-        "\"start_time\":%lu,"
-        "\"end_time\":%lu,"
-        "\"duration_s\":%lu"
-        "}",
-        s->session_id,
-        evse_serial ? evse_serial : "",
-        (long)s->meter_start_wh,
-        (long)s->meter_stop_wh,
-        (long)(s->meter_stop_wh - s->meter_start_wh),
-        (unsigned long)s->start_time,
-        (unsigned long)s->end_time,
-        (unsigned long)(s->end_time - s->start_time));
+        "\"idempotency_key\":\"%s\","
+        "\"request_id\":\"%s\","
+        "\"sessions\":[{"
+        "\"partner_customer_ref\":\"%s\","
+        "\"external_charger_id\":\"%s\","
+        "\"external_session_id\":\"%s\","
+        "\"session_start\":\"%s\","
+        "\"session_end\":\"%s\","
+        "\"kwh\":%.3f,"
+        "\"meter_start_wh\":%ld,"
+        "\"meter_end_wh\":%ld"
+        "}]}",
+        session->session_id, session->session_id,
+        customer_ref, charger_id, session->session_id,
+        start_iso, end_iso, kwh,
+        (long)session->meter_start_wh, (long)session->meter_stop_wh);
 
-    if (n < 0) return 0;
+    if (n < 0 || n >= (int)sizeof(body)) return 0;   // truncated: schema grew beyond the buffer
     size_t need = (size_t)n;
-    if (!buf || buf_len <= need) return need + 1;   // caller must retry with a larger buffer
+    if (!buf || buf_len <= need) return need + 1;    // caller must retry with a larger buffer
+    memcpy(buf, body, need + 1);
+    return need;
+}
+
+size_t buildWebhookTokenRequest(char *buf, size_t buf_len, const char *client_id, const char *client_secret) {
+    // Isolated OAuth2 client_credentials request contract:
+    //   POST /api/partner/v1/token
+    //   {"grant_type":"client_credentials","client_id":"...","client_secret":"..."}
+    char body[512];
+    int n = snprintf(body, sizeof(body),
+        "{\"grant_type\":\"client_credentials\",\"client_id\":\"%s\",\"client_secret\":\"%s\"}",
+        client_id ? client_id : "", client_secret ? client_secret : "");
+    if (n < 0 || n >= (int)sizeof(body)) return 0;
+    size_t need = (size_t)n;
+    if (!buf || buf_len <= need) return need + 1;
     memcpy(buf, body, need + 1);
     return need;
 }

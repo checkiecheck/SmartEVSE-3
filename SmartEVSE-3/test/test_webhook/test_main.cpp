@@ -9,7 +9,8 @@
 ;      2. 0 kWh session on plug/unplug without charging (ignored)
 ;      3. Queue persistence across a simulated restart + full ring buffer
 ;      4. HTTP 200/201/409 (dequeue) vs 5xx/timeout (backoff retry, same session_id)
-;      5. Safe defaults (disabled) and the isolated payload contract
+;      5. Safe defaults (disabled), the OAuth token request contract
+;         and the isolated batch push payload contract
 ;
 ;    Permission is hereby granted, free of charge, to any person obtaining a copy
 ;    of this software and associated documentation files (the "Software"), to deal
@@ -160,6 +161,7 @@ void test_classify_response(void) {
     // Delivered: remove from queue
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_ACK, webhook_classify_response(200));
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_ACK, webhook_classify_response(201));
+    TEST_ASSERT_EQUAL(WEBHOOK_RESULT_ACK, webhook_classify_response(202));   // batch push: accepted
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_ACK, webhook_classify_response(409));
     // Temporary failure: retry with backoff
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_RETRY, webhook_classify_response(500));
@@ -168,8 +170,9 @@ void test_classify_response(void) {
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_RETRY, webhook_classify_response(0));    // timeout
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_RETRY, webhook_classify_response(-1));  // connection error
     // Permanent client error: drop
+    TEST_ASSERT_EQUAL(WEBHOOK_RESULT_RETRY, webhook_classify_response(401)); // token expired: refresh and retry
+    TEST_ASSERT_EQUAL(WEBHOOK_RESULT_RETRY, webhook_classify_response(403));  // token revoked: refresh and retry
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_DROP, webhook_classify_response(400));
-    TEST_ASSERT_EQUAL(WEBHOOK_RESULT_DROP, webhook_classify_response(401));
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_DROP, webhook_classify_response(404));
 }
 
@@ -218,6 +221,15 @@ void test_retry_keeps_same_session_id(void) {
 // ---------------------------------------------------------------------------
 // 4b. End-to-end delivery against the mock HTTP server
 // ---------------------------------------------------------------------------
+// Partner identity used by the payload contract tests (see docs/webhook.md)
+static WebhookPartnerCfg testPartnerCfg(void) {
+    WebhookPartnerCfg pc;
+    memset(&pc, 0, sizeof(pc));
+    strcpy(pc.partner_customer_ref, "cust-123");
+    strcpy(pc.external_charger_id, "charger-456");
+    return pc;
+}
+
 void test_delivery_200_removes_from_queue(void) {
     WebhookCore c;
     c.set_id_prefix("SE-42");
@@ -230,8 +242,9 @@ void test_delivery_200_removes_from_queue(void) {
 
     WebhookSession s;
     TEST_ASSERT_TRUE(c.peekDue(t + 4000, &s));
+    WebhookPartnerCfg pc = testPartnerCfg();
     char payload[512];
-    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, "42") > 0);
+    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, &pc) > 0);
 
     std::string response;
     TEST_ASSERT_EQUAL(200, mockHttpPost(server.port(), "/api/session", payload, "secret", response));
@@ -245,10 +258,12 @@ void test_delivery_200_removes_from_queue(void) {
     TEST_ASSERT_EQUAL_STRING("POST", reqs[0].method.c_str());
     TEST_ASSERT_EQUAL_STRING("/api/session", reqs[0].path.c_str());
     TEST_ASSERT_EQUAL_STRING("Bearer secret", reqs[0].authorization.c_str());
-    TEST_ASSERT_TRUE(reqs[0].body.find("\"session_id\"") != std::string::npos);
-    TEST_ASSERT_TRUE(reqs[0].body.find("\"meterStart\":1000") != std::string::npos);
-    TEST_ASSERT_TRUE(reqs[0].body.find("\"meterStop\":2500") != std::string::npos);
-    TEST_ASSERT_TRUE(reqs[0].body.find("\"energy_wh\":1500") != std::string::npos);
+    TEST_ASSERT_TRUE(reqs[0].body.find("\"external_session_id\"") != std::string::npos);
+    TEST_ASSERT_TRUE(reqs[0].body.find("\"partner_customer_ref\":\"cust-123\"") != std::string::npos);
+    TEST_ASSERT_TRUE(reqs[0].body.find("\"external_charger_id\":\"charger-456\"") != std::string::npos);
+    TEST_ASSERT_TRUE(reqs[0].body.find("\"meter_start_wh\":1000") != std::string::npos);
+    TEST_ASSERT_TRUE(reqs[0].body.find("\"meter_end_wh\":2500") != std::string::npos);
+    TEST_ASSERT_TRUE(reqs[0].body.find("\"kwh\":1.500") != std::string::npos);
 }
 
 void test_delivery_5xx_then_201_retries_with_same_session_id(void) {
@@ -267,9 +282,10 @@ void test_delivery_5xx_then_201_retries_with_same_session_id(void) {
     char payload[512];
     std::string response;
 
+    WebhookPartnerCfg pc = testPartnerCfg();
     // Attempt 1 -> HTTP 500: keep the record, schedule a retry
     TEST_ASSERT_TRUE(c.peekDue(t + 200, &s));
-    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, "42") > 0);
+    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, &pc) > 0);
     TEST_ASSERT_EQUAL(500, mockHttpPost(server.port(), "/", payload, "", response));
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_RETRY, webhook_classify_response(500));
     c.nack(t + 200);
@@ -281,7 +297,7 @@ void test_delivery_5xx_then_201_retries_with_same_session_id(void) {
     TEST_ASSERT_TRUE(c.peekDue(later, &s));
 
     // Attempt 2 -> HTTP 201: delivered, removed from the queue
-    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, "42") > 0);
+    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, &pc) > 0);
     TEST_ASSERT_EQUAL(201, mockHttpPost(server.port(), "/", payload, "", response));
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_ACK, webhook_classify_response(201));
     c.ack(later);
@@ -322,9 +338,10 @@ void test_delivery_409_removes_from_queue(void) {
     server.enqueueResponse(409);   // receiver already has this session: treat as delivered
 
     WebhookSession s;
+    WebhookPartnerCfg pc = testPartnerCfg();
     char payload[512];
     TEST_ASSERT_TRUE(c.peekDue(t + 200, &s));
-    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, "42") > 0);
+    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, &pc) > 0);
     std::string response;
     TEST_ASSERT_EQUAL(409, mockHttpPost(server.port(), "/", payload, "", response));
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_ACK, webhook_classify_response(409));
@@ -340,6 +357,32 @@ void test_safe_defaults_disabled(void) {
     TEST_ASSERT_EQUAL_UINT8(0, WEBHOOK_ENABLED_DEFAULT);
 }
 
+void test_iso8601_format(void) {
+    // Payload timestamps are ISO 8601 UTC strings (see the partner API spec)
+    char buf[32];
+    TEST_ASSERT_EQUAL_UINT32(20, webhook_format_iso8601(buf, sizeof(buf), 1700000000));
+    TEST_ASSERT_EQUAL_STRING("2023-11-14T22:13:20Z", buf);
+    TEST_ASSERT_EQUAL_UINT32(20, webhook_format_iso8601(buf, sizeof(buf), 1700003600));
+    TEST_ASSERT_EQUAL_STRING("2023-11-14T23:13:20Z", buf);
+    // Buffer too small or missing: returns the required size (21 incl. NUL)
+    TEST_ASSERT_EQUAL_UINT32(21, webhook_format_iso8601(NULL, 0, 1700000000));
+    TEST_ASSERT_EQUAL_UINT32(21, webhook_format_iso8601(buf, 10, 1700000000));
+}
+
+void test_token_request_contract(void) {
+    // OAuth2 client_credentials token request body (see docs/webhook.md)
+    char req[512];
+    size_t n = buildWebhookTokenRequest(req, sizeof(req), "ptr_test_client", "psec_secret");
+    TEST_ASSERT_TRUE(n > 0 && n < sizeof(req));
+    TEST_ASSERT_EQUAL_CHAR('{', req[0]);
+    TEST_ASSERT_EQUAL_CHAR('}', req[n - 1]);
+    TEST_ASSERT_TRUE(strstr(req, "\"grant_type\":\"client_credentials\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(req, "\"client_id\":\"ptr_test_client\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(req, "\"client_secret\":\"psec_secret\"") != NULL);
+    // Buffer too small: returns the required size
+    TEST_ASSERT_TRUE(buildWebhookTokenRequest(NULL, 0, "ptr_test_client", "psec_secret") > n);
+}
+
 void test_build_payload_contract(void) {
     WebhookSession s;
     memset(&s, 0, sizeof(s));
@@ -349,22 +392,26 @@ void test_build_payload_contract(void) {
     s.start_time = 1700000000;
     s.end_time = 1700003600;
 
+    WebhookPartnerCfg pc = testPartnerCfg();
     char payload[512];
-    size_t n = buildWebhookPayload(payload, sizeof(payload), &s, "42");
+    size_t n = buildWebhookPayload(payload, sizeof(payload), &s, &pc);
     TEST_ASSERT_TRUE(n > 0 && n < sizeof(payload));
 
     // Isolated contract: every documented field is present (see docs/webhook.md)
-    TEST_ASSERT_TRUE(strstr(payload, "\"session_id\":\"SE-42-1700000000-1\"") != NULL);
-    TEST_ASSERT_TRUE(strstr(payload, "\"meterStart\":1000") != NULL);
-    TEST_ASSERT_TRUE(strstr(payload, "\"meterStop\":2500") != NULL);
-    TEST_ASSERT_TRUE(strstr(payload, "\"start_time\":1700000000") != NULL);
-    TEST_ASSERT_TRUE(strstr(payload, "\"end_time\":1700003600") != NULL);
-    TEST_ASSERT_TRUE(strstr(payload, "\"energy_wh\":1500") != NULL);
-    TEST_ASSERT_TRUE(strstr(payload, "\"duration_s\":3600") != NULL);
-    TEST_ASSERT_TRUE(strstr(payload, "\"evse_serial\":\"42\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"idempotency_key\":\"SE-42-1700000000-1\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"request_id\":\"SE-42-1700000000-1\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"sessions\":[{") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"partner_customer_ref\":\"cust-123\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"external_charger_id\":\"charger-456\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"external_session_id\":\"SE-42-1700000000-1\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"session_start\":\"2023-11-14T22:13:20Z\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"session_end\":\"2023-11-14T23:13:20Z\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"kwh\":1.500") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"meter_start_wh\":1000") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"meter_end_wh\":2500") != NULL);
 
     // Buffer too small: returns the required size
-    TEST_ASSERT_TRUE(buildWebhookPayload(NULL, 0, &s, "42") > n);
+    TEST_ASSERT_TRUE(buildWebhookPayload(NULL, 0, &s, &pc) > n);
 }
 
 int runUnityTests(void) {
@@ -382,6 +429,8 @@ int runUnityTests(void) {
     RUN_TEST(test_delivery_409_removes_from_queue);
     RUN_TEST(test_safe_defaults_disabled);
     RUN_TEST(test_build_payload_contract);
+    RUN_TEST(test_iso8601_format);
+    RUN_TEST(test_token_request_contract);
     return UNITY_END();
 }
 
