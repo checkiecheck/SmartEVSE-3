@@ -1,4 +1,4 @@
-successfully downloaded text file (SHA: 98ff6be1789ee363dec3c6e4c8347f2758d79df4)#if defined(ESP32)
+successfully downloaded text file (SHA: 87a4b3842b5c20078d14891ef5f716413835a3b7)successfully downloaded text file (SHA: 98ff6be1789ee363dec3c6e4c8347f2758d79df4)#if defined(ESP32)
 
 #include <WiFi.h>
 #include <vector>
@@ -1800,7 +1800,8 @@ static void fn_http_server(struct mg_connection *c, int ev, void *ev_data) {
               preferences.end();       
             }
 #ifndef SENSORBOX_VERSION
-            DeleteAllRFID();                                      // All RFID UIDs            extern void webhookResetQueue(void);                  // Pending webhook sessions (LittleFS)
+            DeleteAllRFID();                                      // All RFID UIDs
+            extern void webhookResetQueue(void);                  // Pending webhook sessions (LittleFS)
             webhookResetQueue();
 
 #endif            
