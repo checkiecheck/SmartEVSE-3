@@ -69,7 +69,7 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          PLATFORMIO_BUILD_FLAGS='-DVERSION=\"vwebhook-test"\ -DDBG=0' pio run -d SmartEVSE-3 -e release 2>&1 | tee build.log
+          PLATFORMIO_BUILD_FLAGS='-DVERSION=\"vwebhook-test\" -DDBG=0' pio run -d SmartEVSE-3 -e release 2>&1 | tee build.log
       - name: Surface build errors as annotations
         run: |
           # Publish the first error lines as workflow annotations, so the
