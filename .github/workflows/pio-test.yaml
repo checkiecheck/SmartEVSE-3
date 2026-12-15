@@ -1,4 +1,4 @@
-successfully downloaded text file (SHA: f7ffb3bb628cfa8ab6efe05c385f5245f63a87f4)name: PlatformIO unit tests and build
+name: PlatformIO unit tests and build
 
 # Runs the native webhook unit tests (incl. mock HTTP server) on every push to
 # master / release / feature branches and on pull requests, and verifies the
