@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+successfully downloaded text file (SHA: bbecbdaf1d7216c069ea7b57ecba5725dc2485f1)<!DOCTYPE html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
@@ -231,6 +231,36 @@
             </label>
           </div>
           <div class="actions" style="margin-top:10px"><button class="btn pri" id="mqtt-save">Save MQTT</button></div>
+        </details>
+      </div>
+      <div class="section">
+        <h2>Webhook</h2>
+        <div class="ln"></div>
+      </div>
+      <div class="card" style="margin-top:10px">
+        <div class="row" style="margin-bottom:8px">
+          <span>Status</span>
+          <b id="webhook-status">&mdash;</b>
+        </div>
+        <details id="webhook-details">
+          <summary style="cursor:pointer;font-size:13px;color:var(--fg2);margin-bottom:8px">Edit settings</summary>
+          <div class="fields" style="align-items:center">
+            <label class="switch" title="Push a JSON payload to your own API once per completed charging session (plug-to-plug)">
+              <input type="checkbox" id="webhook-enable">
+              <span class="track"><span class="knob"></span></span>
+            Enable webhook</label>
+          </div>
+          <div id="webhook-settings" style="margin-top:10px">
+            <div class="fields" style="align-items:flex-end">
+              <label class="f" style="flex:1;min-width:220px" title="URL of your API endpoint; one HTTP POST per completed charging session">URL
+                <input type="url" id="webhook-url" placeholder="https://example.com/api/chargingsession">
+              </label>
+            </div>
+            <div class="fields" style="margin-top:8px;align-items:flex-end">
+              <label class="f" style="flex:1;min-width:220px" title="Optional bearer token, sent as 'Authorization: Bearer <token>' header">Token (optional)<input type="password" id="webhook-token" autocomplete="new-password" placeholder="unchanged"></label>
+            </div>
+            <div class="actions" style="margin-top:10px"><button class="btn pri" id="webhook-save">Save Webhook</button></div>
+          </div>
         </details>
       </div>
       <div class="section">
@@ -535,6 +565,17 @@ function render() {
   } else $("mqtt-card").classList.add("hidden");
 
   
+  if (d.webhook) {
+    const wen = !!d.webhook.enabled;
+    $("webhook-status").innerHTML = '<span class="' + (wen ? "ok" : "err") + '">' + (wen ? "Enabled" : "Disabled") + "</span>" +
+      (d.webhook.queue ? " (" + d.webhook.queue + " queued)" : "");
+    $("webhook-enable").checked = wen;
+    if (!$("webhook-details").open) {
+      $("webhook-url").value = d.webhook.url || "";
+      $("webhook-token").placeholder = d.webhook.token_set ? "unchanged" : "";
+    }
+  }
+
   if (d.ocpp) {
     const ou = d.ocpp.status === "Connected";
     $("ocpp-status").innerHTML = '<span class="' + (ou ? "ok" : "err") + '">' + esc(d.ocpp.status) + "</span>";
@@ -643,6 +684,21 @@ $("ocpp-save").onclick = function () {
     if (ok) { toast("OCPP settings saved"); $("ocpp-details").open = false; poll(); }
   });
 };
+$("webhook-enable").onchange = (e) =>
+  postSettings(new URLSearchParams({ webhook_update: "1", webhook_enabled: e.target.checked ? 1 : 0 })).then(() => poll());
+$("webhook-save").onclick = function () {
+  const p = new URLSearchParams({
+    webhook_update: "1",
+    webhook_url: $("webhook-url").value,
+    webhook_enabled: $("webhook-enable").checked ? "1" : "0"
+  });
+  const tok = $("webhook-token").value;
+  if (tok) p.set("webhook_token", tok); // empty = unchanged
+  postSettings(p).then((ok) => {
+    if (ok) { toast("Webhook settings saved"); $("webhook-details").open = false; $("webhook-token").value = ""; poll(); }
+  });
+};
+
 
 
 (function () {
