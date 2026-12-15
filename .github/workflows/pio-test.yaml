@@ -32,7 +32,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install --upgrade platformio
       - name: Run native unit tests
-        run: pio test -d SmartEVSE-3 -e native -v
+        id: tests
+        continue-on-error: true
+        run: |
+          pio test -d SmartEVSE-3 -e native -v 2>&1 | tee test.log
+          echo "exit=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+      - name: Surface test errors as annotations
+        run: |
+          # Publish the first error lines as workflow annotations, so the
+          # failure reason is visible without opening the raw logs.
+          grep -E 'Error|error:|FAILED|Traceback|undefined reference' test.log | head -20 | while IFS= read -r line; do
+            echo "::error::${line:0:240}"
+          done || true
+          test "${{ steps.tests.outputs.exit }}" = "0"
 
   esp32-build:
     name: ESP32 release build (compile + memory budget)
