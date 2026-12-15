@@ -1,4 +1,4 @@
-name: PlatformIO unit tests and build
+successfully downloaded text file (SHA: f7ffb3bb628cfa8ab6efe05c385f5245f63a87f4)name: PlatformIO unit tests and build
 
 # Runs the native webhook unit tests (incl. mock HTTP server) on every push to
 # master / release / feature branches and on pull requests, and verifies the
@@ -54,9 +54,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install --upgrade platformio
       - name: Build release firmware
+        continue-on-error: true
         run: |
           set -o pipefail
-          PLATFORMIO_BUILD_FLAGS='-DVERSION="vwebhook-test" -DDBG=0' pio run -d SmartEVSE-3 -e release | tee build.log
+          PLATFORMIO_BUILD_FLAGS='-DVERSION="vwebhook-test" -DDBG=0' pio run -d SmartEVSE-3 -e release 2>&1 | tee build.log
+      - name: Surface build errors as annotations
+        run: |
+          # Publish the first error lines as workflow annotations, so the
+          # failure reason is visible without opening the raw logs.
+          grep -E 'Error|error:|FAILED|Traceback' build.log | head -20 | while IFS= read -r line; do
+            echo "::error::${line:0:240}"
+          done || true
+          grep -q 'SUCCESS' build.log
       - name: Check memory budget
         run: |
           # Fails when RAM or Flash usage exceeds 99%, so a regression that
