@@ -1,4 +1,4 @@
-/*
+successfully downloaded text file (SHA: 61655c23c382d93dd53eab9776f85fa7defac456)/*
 ;    Project: Smart EVSE v3
 ;
 ;    test/webhook/test_main.cpp - PlatformIO native unit tests for the
@@ -367,5 +367,26 @@ void test_build_payload_contract(void) {
     TEST_ASSERT_TRUE(buildWebhookPayload(NULL, 0, &s, "42") > n);
 }
 
-// The PlatformIO Unity test runner is generated automatically by
-// `pio test` and calls the test_* functions above (plus setUp/tearDown).
+int runUnityTests(void) {
+    UNITY_BEGIN();
+    RUN_TEST(test_regular_session_with_pauses_yields_one_session);
+    RUN_TEST(test_zero_kwh_session_is_ignored);
+    RUN_TEST(test_queue_persists_over_simulated_restart);
+    RUN_TEST(test_full_ring_buffer_drops_oldest);
+    RUN_TEST(test_classify_response);
+    RUN_TEST(test_backoff_is_exponential_and_capped);
+    RUN_TEST(test_retry_keeps_same_session_id);
+    RUN_TEST(test_delivery_200_removes_from_queue);
+    RUN_TEST(test_delivery_5xx_then_201_retries_with_same_session_id);
+    RUN_TEST(test_delivery_timeout_is_kept_for_retry);
+    RUN_TEST(test_delivery_409_removes_from_queue);
+    RUN_TEST(test_safe_defaults_disabled);
+    RUN_TEST(test_build_payload_contract);
+    return UNITY_END();
+}
+
+// Entry point for the PlatformIO `native` dev-platform (see the PlatformIO
+// Unity docs: each test needs its own RUN_TEST call inside main).
+int main(void) {
+    return runUnityTests();
+}
