@@ -49,6 +49,7 @@ char RequiredEVCCID[32] = "";                                               // R
 #include "OneWireESP32.h"
 #include "modbus.h"
 #include "meter.h"
+#include "webhook.h"
 
 //OCPP includes
 #include <MicroOcpp.h>
@@ -1293,6 +1294,17 @@ void read_settings() {
         maxTemp = preferences.getUShort("maxTemp", MAX_TEMPERATURE);
         LedMode = preferences.getUChar("LedMode", 0);
         OcppMode = preferences.getUChar("OcppMode", OCPP_MODE);
+        WebhookEnabled = preferences.getUChar("WebhookEnabled", WEBHOOK_ENABLED_DEFAULT);
+        strncpy(WebhookUrl, preferences.getString("WebhookUrl", "").c_str(), sizeof(WebhookUrl) - 1);
+        WebhookUrl[sizeof(WebhookUrl) - 1] = '\0';
+        strncpy(WebhookToken, preferences.getString("WebhookToken", "").c_str(), sizeof(WebhookToken) - 1);
+        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
+        strncpy(WebhookCustomerRef, preferences.getString("WebhookCustomerRef", "").c_str(), sizeof(WebhookCustomerRef) - 1);
+        WebhookCustomerRef[sizeof(WebhookCustomerRef) - 1] = '\0';
+        strncpy(WebhookChargerId, preferences.getString("WebhookChargerId", "").c_str(), sizeof(WebhookChargerId) - 1);
+        WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
+        strncpy(WebhookTemplate, preferences.getString("WebhookTemplate", WEBHOOK_DEFAULT_TEMPLATE).c_str(), sizeof(WebhookTemplate) - 1);
+        WebhookTemplate[sizeof(WebhookTemplate) - 1] = '\0';
 
         preferences.end();                                  
 
@@ -1370,6 +1382,12 @@ void write_settings(void) {
     PREFS_PUT_BOOL_IF_CHANGED("MQTTSmartServer", MQTTSmartServer);
     PREFS_PUT_UCHAR_IF_CHANGED("LedMode", LedMode);
     PREFS_PUT_UCHAR_IF_CHANGED("OcppMode", OcppMode);
+    PREFS_PUT_UCHAR_IF_CHANGED("WebhookEnabled", WebhookEnabled);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookUrl", WebhookUrl);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookToken", WebhookToken);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookCustomerRef", WebhookCustomerRef);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookChargerId", WebhookChargerId);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookTemplate", WebhookTemplate);
 
     _LOG_I("settings saved\n");
 
@@ -1685,6 +1703,14 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         } else {
             doc["ocpp"]["status"] = "Disconnected";
         }
+        doc["webhook"]["enabled"] = (bool)WebhookEnabled;
+        doc["webhook"]["url"] = WebhookUrl;
+        doc["webhook"]["token_set"] = WebhookToken[0] != '\0';
+        doc["webhook"]["customer_ref"] = WebhookCustomerRef;
+        doc["webhook"]["charger_id"] = WebhookChargerId;
+        doc["webhook"]["template"] = WebhookTemplate;
+        doc["webhook"]["queue"] = (unsigned)webhookQueued();
+
 
         doc["home_battery"]["current"] = homeBatteryCurrent;
         doc["home_battery"]["last_update"] = homeBatteryLastUpdate;
@@ -2081,6 +2107,86 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                 MicroOcpp::configuration_save();
             }
         }
+        if(request->hasParam("webhook_update")) {
+            if (request->getParam("webhook_update")->value().toInt() == 1) {
+
+                if(request->hasParam("webhook_enabled")) {
+                    int enable = request->getParam("webhook_enabled")->value().toInt();
+                    if (enable >= 0 && enable <= 1) {                               //boundary check
+                        WebhookEnabled = enable;
+                        shadowPrefs.markUChar("WebhookEnabled", &WebhookEnabled);
+                        doc["webhook_enabled"] = WebhookEnabled;
+                    } else {
+                        doc["webhook_enabled"] = "Value not allowed!";
+                    }
+                }
+
+                if(request->hasParam("webhook_url")) {
+                    String url = request->getParam("webhook_url")->value();
+                    url.trim();
+                    if (url.length() < sizeof(WebhookUrl) && (url.length() == 0 ||
+                        webhook_url_valid(url.c_str()))) {
+                        strncpy(WebhookUrl, url.c_str(), sizeof(WebhookUrl));
+                        WebhookUrl[sizeof(WebhookUrl) - 1] = '\0';
+                        shadowPrefs.markString("WebhookUrl", &WebhookUrl);
+                        doc["webhook_url"] = WebhookUrl;
+                    } else {
+                        doc["webhook_url"] = "URL too long or invalid (https:// only, TLS verified against Amazon Root CA 1)";
+                    }
+                }
+
+                if(request->hasParam("webhook_token")) {
+                    String token = request->getParam("webhook_token")->value();
+                    if (token.length() < sizeof(WebhookToken)) {
+                        strncpy(WebhookToken, token.c_str(), sizeof(WebhookToken));
+                        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
+                        shadowPrefs.markString("WebhookToken", &WebhookToken);
+                        doc["webhook_token_set"] = (bool)(WebhookToken[0] != '\0');
+                    } else {
+                        doc["webhook_token"] = "Token too long (max 128 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_customer_ref")) {
+                    String ref = request->getParam("webhook_customer_ref")->value();
+                    ref.trim();
+                    if (ref.length() < sizeof(WebhookCustomerRef)) {
+                        strncpy(WebhookCustomerRef, ref.c_str(), sizeof(WebhookCustomerRef));
+                        WebhookCustomerRef[sizeof(WebhookCustomerRef) - 1] = '\0';
+                        shadowPrefs.markString("WebhookCustomerRef", &WebhookCustomerRef);
+                        doc["webhook_customer_ref"] = WebhookCustomerRef;
+                    } else {
+                        doc["webhook_customer_ref"] = "Partner customer ref too long (max 64 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_charger_id")) {
+                    String charger = request->getParam("webhook_charger_id")->value();
+                    charger.trim();
+                    if (charger.length() < sizeof(WebhookChargerId)) {
+                        strncpy(WebhookChargerId, charger.c_str(), sizeof(WebhookChargerId));
+                        WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
+                        shadowPrefs.markString("WebhookChargerId", &WebhookChargerId);
+                        doc["webhook_charger_id"] = WebhookChargerId;
+                    } else {
+                        doc["webhook_charger_id"] = "External charger ID too long (max 64 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_template")) {
+                    String tmpl = request->getParam("webhook_template")->value();
+                    if (tmpl.length() < sizeof(WebhookTemplate)) {
+                        strncpy(WebhookTemplate, tmpl.c_str(), sizeof(WebhookTemplate));
+                        WebhookTemplate[sizeof(WebhookTemplate) - 1] = '\0';
+                        shadowPrefs.markString("WebhookTemplate", &WebhookTemplate);
+                        doc["webhook_template"] = "ok";
+                    } else {
+                        doc["webhook_template"] = "Template too long (max 1024 chars)";
+                    }
+                }
+            }
+        }
+
 
         mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                      "Transfer-Encoding: chunked\r\n\r\n");
@@ -3193,6 +3299,9 @@ void setup() {
     if(!LittleFS.begin(true)) {
         _LOG_A("LittleFS Mount Failed\n");
     }
+    // Load the persisted webhook queue and start the (non-blocking) webhook sender task
+    webhookInit();
+
         
     getButtonState();
 /*     * @param Buttons: < o >
@@ -3423,6 +3532,10 @@ void loop() {
         // check if settings need to be written
         // and only write when enough time has passed
         shadowPrefs.loop();
+        // Track charging sessions (plug-to-plug) and wake the webhook sender task.
+        // Runs here in the non time-critical section, never in the load balancing loops.
+        webhookService();
+
 
          // a reboot is requested, but we kindly wait until EV is not charging
         static uint8_t RebootDelay = 5;      
