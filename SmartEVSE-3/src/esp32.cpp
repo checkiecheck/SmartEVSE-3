@@ -1353,3 +1353,2272 @@ void write_settings(void) {
     PREFS_PUT_STRING_IF_CHANGED("EVMeterHostName", EVMeter.DeviceHostName);
     PREFS_PUT_STRING_IF_CHANGED("CircuitHostName", CircuitMeter.DeviceHostName);
     PREFS_PUT_UCHAR_IF_CHANGED("CircuitMeter", CircuitMeter.Type);
+    PREFS_PUT_UCHAR_IF_CHANGED("CircuitMAddress", CircuitMeter.Address);
+    PREFS_PUT_UCHAR_IF_CHANGED("EMEndianness", EMConfig[EM_CUSTOM].Endianness);
+    PREFS_PUT_USHORT_IF_CHANGED("EMIRegister", EMConfig[EM_CUSTOM].IRegister);
+    PREFS_PUT_UCHAR_IF_CHANGED("EMIDivisor", EMConfig[EM_CUSTOM].IDivisor);
+    PREFS_PUT_USHORT_IF_CHANGED("EMURegister", EMConfig[EM_CUSTOM].URegister);
+    PREFS_PUT_UCHAR_IF_CHANGED("EMUDivisor", EMConfig[EM_CUSTOM].UDivisor);
+    PREFS_PUT_USHORT_IF_CHANGED("EMPRegister", EMConfig[EM_CUSTOM].PRegister);
+    PREFS_PUT_UCHAR_IF_CHANGED("EMPDivisor", EMConfig[EM_CUSTOM].PDivisor);
+    PREFS_PUT_USHORT_IF_CHANGED("EMERegister", EMConfig[EM_CUSTOM].ERegister);
+    PREFS_PUT_UCHAR_IF_CHANGED("EMEDivisor", EMConfig[EM_CUSTOM].EDivisor);
+    PREFS_PUT_UCHAR_IF_CHANGED("EMDataType", EMConfig[EM_CUSTOM].DataType);
+    PREFS_PUT_UCHAR_IF_CHANGED("EMFunction", EMConfig[EM_CUSTOM].Function);
+    PREFS_PUT_UCHAR_IF_CHANGED("WIFImode", WIFImode);
+    PREFS_PUT_USHORT_IF_CHANGED("EnableC2", EnableC2);
+    PREFS_PUT_USHORT_IF_CHANGED("CapacityMode", CapacityMode);
+    static String intervals;
+    intervals = GetIntervalString();  // Build once, reuse.
+    PREFS_PUT_STRING_IF_CHANGED("intervals_json", intervals);
+#if MODEM
+    PREFS_PUT_STRING_IF_CHANGED("RequiredEVCCID", RequiredEVCCID);
+#endif
+    PREFS_PUT_USHORT_IF_CHANGED("maxTemp", maxTemp);
+    PREFS_PUT_UCHAR_IF_CHANGED("AutoUpdate", AutoUpdate);
+    PREFS_PUT_UCHAR_IF_CHANGED("LCDlock", LCDlock);
+    PREFS_PUT_UCHAR_IF_CHANGED("CableLock", CableLock);
+    PREFS_PUT_USHORT_IF_CHANGED("LCDPin", LCDPin);
+    PREFS_PUT_BOOL_IF_CHANGED("MQTTSmartServer", MQTTSmartServer);
+    PREFS_PUT_UCHAR_IF_CHANGED("LedMode", LedMode);
+    PREFS_PUT_UCHAR_IF_CHANGED("OcppMode", OcppMode);
+    PREFS_PUT_UCHAR_IF_CHANGED("WebhookEnabled", WebhookEnabled);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookUrl", WebhookUrl);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookToken", WebhookToken);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookCustomerRef", WebhookCustomerRef);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookChargerId", WebhookChargerId);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookTemplate", WebhookTemplate);
+
+    _LOG_I("settings saved\n");
+
+    if (LoadBl == 1) {                                                          // Master mode
+        // Broadcast settings to other controllers
+        BroadcastSettings();
+    }
+
+    ConfigChanged = 1;                                                          // FIXME this variable never reset to 0?
+}
+
+
+/* Takes TimeString in format
+ * String = "2023-04-14T11:31"
+ * and store it in the DelayedTimeStruct
+ * returns 0 on success, 1 on failure
+*/
+int StoreTimeString(String DelayedTimeStr, DelayedTimeStruct *DelayedTime) {
+    // Parse the time string
+    tm delayedtime_tm = {};
+    if (strptime(DelayedTimeStr.c_str(), "%Y-%m-%dT%H:%M", &delayedtime_tm)) {
+        delayedtime_tm.tm_isdst = -1;                 //so mktime is going to figure out whether DST is there or not
+        DelayedTime->epoch2 = mktime(&delayedtime_tm) - EPOCH2_OFFSET;
+        // Compare the times
+        time_t now = time(nullptr);             //get current local time
+        struct tm tm_now;
+        DelayedTime->diff = DelayedTime->epoch2 - (mktime(localtime_r(&now, &tm_now)) - EPOCH2_OFFSET);
+        return 0;
+    }
+    //error TODO not sure whether we keep the old time or reset it to zero?
+    //DelayedTime.epoch2 = 0;
+    //DelayedTime.diff = 0;
+    return 1;
+}
+
+
+#if MODEM
+// Recompute State of Charge, in case we have a known initial state of charge
+// This function is called by kWh logic and after an EV state update through API, Serial or MQTT
+void RecomputeSoC(void) {
+    if (InitialSoC > 0 && FullSoC > 0 && EnergyCapacity > 0) {
+        if (InitialSoC == FullSoC) {
+            // We're already at full SoC
+            ComputedSoC = FullSoC;
+            RemainingSoC = 0;
+            TimeUntilFull = -1;
+        } else {
+            int EnergyRemaining = -1;
+            int TargetEnergyCapacity = (FullSoC / 100.f) * EnergyCapacity;
+
+            if (EnergyRequest > 0) {
+                // Attempt to use EnergyRequest to determine SoC with greater accuracy
+                EnergyRemaining = EVMeter.EnergyCharged > 0 ? (EnergyRequest - EVMeter.EnergyCharged) : EnergyRequest;
+            } else {
+                // We use a rough estimation based on FullSoC and EnergyCapacity
+                EnergyRemaining = TargetEnergyCapacity - (EVMeter.EnergyCharged + (InitialSoC / 100.f) * EnergyCapacity);
+            }
+
+            RemainingSoC = ((FullSoC * EnergyRemaining) / TargetEnergyCapacity);
+            ComputedSoC = RemainingSoC > 1 ? (FullSoC - RemainingSoC) : FullSoC;
+
+            // Only attempt to compute the SoC and TimeUntilFull if we have a EnergyRemaining and PowerMeasured
+            if (EnergyRemaining > -1) {
+                int TimeToGo = -1;
+                // Do a very simple estimation in seconds until car would reach FullSoC according to current charging power
+                if (EVMeter.PowerMeasured > 0) {
+                    // Use real-time PowerMeasured data if available
+                    TimeToGo = (3600 * EnergyRemaining) / EVMeter.PowerMeasured;
+                } else if (Mode != MODE_SOLAR && MaxCapacity != 0) { //prevent divide by zero
+                    // Else, fall back on the theoretical maximum of the cable + nr of phases
+                    TimeToGo = (3600 * EnergyRemaining) / (MaxCapacity * (Nr_Of_Phases_Charging * 230));
+                }
+
+                // Wait until we have a somewhat sensible estimation while still respecting granny chargers
+                if (TimeToGo < 100000) {
+                    TimeUntilFull = TimeToGo;
+                }
+            }
+
+            // We can't possibly charge to over 100% SoC
+            if (ComputedSoC > FullSoC) {
+                ComputedSoC = FullSoC;
+                RemainingSoC = 0;
+                TimeUntilFull = -1;
+            }
+
+            _LOG_I("SoC: EnergyRemaining %i RemaningSoC %i EnergyRequest %i EnergyCharged %i EnergyCapacity %i ComputedSoC %i FullSoC %i TimeUntilFull %i TargetEnergyCapacity %i\n", EnergyRemaining, RemainingSoC, EnergyRequest, EVMeter.EnergyCharged, EnergyCapacity, ComputedSoC, FullSoC, TimeUntilFull, TargetEnergyCapacity);
+        }
+    } else {
+        if (TimeUntilFull != -1) TimeUntilFull = -1;
+    }
+    // There's also the possibility an external API/app is used for SoC info. In such case, we allow setting ComputedSoC directly.
+}
+
+
+// EV disconnected from charger. Triggered after 60 seconds of disconnect
+// This is done so we can "re-plug" the car in the Modem process without triggering disconnect events
+void DisconnectEvent(void){
+    _LOG_A("EV disconnected for a while. Resetting SoC states");
+    uint8_t ModemStage = 0; // Enable Modem states again
+    InitialSoC = -1;
+    FullSoC = -1;
+    RemainingSoC = -1;
+    ComputedSoC = -1;
+    EnergyCapacity = -1;
+    EnergyRequest = -1;
+    TimeUntilFull = -1;
+    strncpy(EVCCID, "", sizeof(EVCCID));
+}
+#endif //MODEM
+
+
+//make mongoose 7.14 compatible with 7.13
+#define mg_http_match_uri(X,Y) mg_match(X->uri, mg_str(Y), NULL)
+
+// Print adapter that streams ArduinoJson output as HTTP chunks, avoiding the
+// intermediate `String json; serializeJson(doc, json);` allocation which
+// otherwise peaks at ~2x the serialized size on the heap.
+struct MgChunkPrint : public Print {
+    struct mg_connection *c;
+    uint8_t buf[256];
+    size_t n = 0;
+    MgChunkPrint(struct mg_connection *cc) : c(cc) {}
+    void flushBuf() { if (n) { mg_http_write_chunk(c, (const char*)buf, n); n = 0; } }
+    size_t write(uint8_t b) override {
+        buf[n++] = b;
+        if (n == sizeof(buf)) flushBuf();
+        return 1;
+    }
+    size_t write(const uint8_t *p, size_t l) override {
+        size_t orig = l;
+        while (l) {
+            size_t s = sizeof(buf) - n;
+            if (s > l) s = l;
+            memcpy(buf + n, p, s); n += s; p += s; l -= s;
+            if (n == sizeof(buf)) flushBuf();
+        }
+        return orig;
+    }
+    ~MgChunkPrint() { flushBuf(); mg_http_write_chunk(c, "", 0); }
+};
+
+// handles URI, returns true if handled, false if not
+bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerRequest* request) {
+//    if (mg_match(hm->uri, mg_str("/settings"), NULL)) {               // REST API call?
+    if (mg_http_match_uri(hm, "/settings")) {                            // REST API call?
+      if (!memcmp("GET", hm->method.buf, hm->method.len)) {                     // if GET
+        String mode = "N/A";
+        int modeId = -1;
+        if(AccessStatus == OFF)  {
+            mode = "OFF";
+            modeId=0;
+        } else if(AccessStatus == PAUSE)  {
+            mode = "PAUSE";
+            modeId=4;
+        } else {
+            switch(Mode) {
+                case MODE_NORMAL: mode = "NORMAL"; modeId=1; break;
+                case MODE_SOLAR: mode = "SOLAR"; modeId=2; break;
+                case MODE_SMART: mode = "SMART"; modeId=3; break;
+            }
+        }
+        if (mode == "N/A") { //this should never happen, but it does
+            _LOG_A("ERROR: mode=%s, Mode=%u, modeId=%d, AccessStatus=%u.\n", mode.c_str(), Mode, modeId, AccessStatus);
+        }
+        String backlight = "N/A";
+        switch(BacklightSet) {
+            case 0: backlight = "OFF"; break;
+            case 1: backlight = "ON"; break;
+            case 2: backlight = "DIMMED"; break;
+        }
+        String evstate = StrStateNameWeb[State];
+        String error = getErrorNameWeb(ErrorFlags);
+        int errorId = getErrorId(ErrorFlags);
+
+        if (ErrorFlags & LESS_6A) {
+            evstate += " - " + error;
+            error = "None";
+            errorId = 0;
+        }
+
+        boolean evConnected = pilot != PILOT_12V;                    //when access bit = 1, p.ex. in OFF mode, the STATEs are no longer updated
+
+        // Static doc: allocated once on first /settings GET, reused forever.
+        // Avoids ~3 KB heap churn every few seconds when the web statuspage polls.
+        static DynamicJsonDocument doc(3072); // https://arduinojson.org/v6/assistant/
+        doc.clear();
+        doc["version"] = String(VERSION);
+        doc["serialnr"] = serialnr;
+        doc["mode"] = mode;
+        doc["mode_id"] = modeId;
+        doc["car_connected"] = evConnected;
+
+        if(WiFi.isConnected()) {
+            switch(WiFi.status()) {
+                case WL_NO_SHIELD:          doc["wifi"]["status"] = "WL_NO_SHIELD"; break;
+                case WL_IDLE_STATUS:        doc["wifi"]["status"] = "WL_IDLE_STATUS"; break;
+                case WL_NO_SSID_AVAIL:      doc["wifi"]["status"] = "WL_NO_SSID_AVAIL"; break;
+                case WL_SCAN_COMPLETED:     doc["wifi"]["status"] = "WL_SCAN_COMPLETED"; break;
+                case WL_CONNECTED:          doc["wifi"]["status"] = "WL_CONNECTED"; break;
+                case WL_CONNECT_FAILED:     doc["wifi"]["status"] = "WL_CONNECT_FAILED"; break;
+                case WL_CONNECTION_LOST:    doc["wifi"]["status"] = "WL_CONNECTION_LOST"; break;
+                case WL_DISCONNECTED:       doc["wifi"]["status"] = "WL_DISCONNECTED"; break;
+                default:                    doc["wifi"]["status"] = "UNKNOWN"; break;
+            }
+
+            doc["wifi"]["ssid"] = WiFi.SSID();    
+            doc["wifi"]["rssi"] = WiFi.RSSI();    
+            doc["wifi"]["bssid"] = WiFi.BSSIDstr();  
+        }
+
+        doc["eth"]["present"] = EthPresent;
+        doc["eth"]["connected"] = EthConnected;
+        doc["eth"]["has_ip"] = EthHasIP;
+        if (EthHasIP) {
+            doc["eth"]["ip"] = ch390_get_ip();
+        }
+        if (EthPresent) {
+            uint8_t eth_mac[6];
+            esp_read_mac(eth_mac, ESP_MAC_ETH);
+            char mac_str[18];
+            snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     eth_mac[0], eth_mac[1], eth_mac[2], eth_mac[3], eth_mac[4], eth_mac[5]);
+            doc["eth"]["mac"] = mac_str;
+        }
+        
+        doc["evse"]["temp"] = TempEVSE;
+        doc["evse"]["temp_max"] = maxTemp;
+        doc["evse"]["connected"] = evConnected;
+        doc["evse"]["access"] = AccessStatus;
+        doc["evse"]["mode"] = Mode;
+        doc["evse"]["loadbl"] = LoadBl;
+        doc["evse"]["pwm"] = CurrentPWM;
+        doc["evse"]["custombutton"] = CustomButton;
+        doc["evse"]["solar_stop_timer"] = SolarStopTimer;
+        doc["evse"]["state"] = evstate;
+        doc["evse"]["state_id"] = State;
+        doc["evse"]["error"] = error;
+        doc["evse"]["error_id"] = errorId;
+        doc["evse"]["rfidreader"] = StrRFIDReader[RFIDReader];
+        doc["evse"]["nrofphases"] = Nr_Of_Phases_Charging;
+        doc["evse"]["rfid"] = !RFIDReader ? "Not Installed" : RFIDstatus >= 8 ? "NOSTATUS" : StrRFIDStatusWeb[RFIDstatus];
+        if (RFIDReader) {
+            char buf[15];
+            printRFID(buf);
+            doc["evse"]["rfid_lastread"] = buf;
+        }
+
+        doc["settings"]["charge_current"] = Balanced[0];
+        doc["settings"]["override_current"] = OverrideCurrent;
+        doc["settings"]["current_min"] = MinCurrent;
+        doc["settings"]["current_max"] = MaxCurrent;
+        doc["settings"]["current_main"] = MaxMains;
+        doc["settings"]["current_max_circuit"] = MaxCircuit;
+        doc["settings"]["current_max_sum_mains"] = MaxSumMains;
+        doc["settings"]["max_sum_mains_time"] = MaxSumMainsTime;
+        doc["settings"]["solar_max_import"] = ImportCurrent;
+        doc["settings"]["solar_start_current"] = StartCurrent;
+        doc["settings"]["solar_stop_time"] = StopTime;
+        doc["settings"]["enable_C2"] = StrEnableC2[EnableC2];
+        doc["settings"]["mains_meter"] = EMConfig[MainsMeter.Type].Desc;
+        doc["settings"]["starttime"] = (DelayedStartTime.epoch2 ? DelayedStartTime.epoch2 + EPOCH2_OFFSET : 0);
+        doc["settings"]["stoptime"] = (DelayedStopTime.epoch2 ? DelayedStopTime.epoch2 + EPOCH2_OFFSET : 0);
+        doc["settings"]["repeat"] = DelayedRepeat;
+        doc["settings"]["lcdlock"] = LCDlock;
+        doc["settings"]["lock"] = Lock;
+        doc["settings"]["cablelock"] = CableLock;
+        doc["settings"]["ledmode"] = LedMode;
+        doc["settings"]["capacity_mode"] = CapacityMode;
+        String intervalsStr = GetIntervalString();
+        doc["settings"]["intervals"] = serialized(intervalsStr);   // ArduinoJson magic: parse string as JSON
+#if MODEM
+            doc["settings"]["required_evccid"] = RequiredEVCCID;
+            doc["settings"]["modem"] = "Experiment";
+            doc["ev_state"]["initial_soc"] = InitialSoC;
+            doc["ev_state"]["remaining_soc"] = RemainingSoC;
+            doc["ev_state"]["full_soc"] = FullSoC;
+            doc["ev_state"]["energy_capacity"] = EnergyCapacity > 0 ? EnergyCapacity : -1; // Wh
+            doc["ev_state"]["energy_request"] = EnergyRequest > 0 ? EnergyRequest : -1; // Wh
+            doc["ev_state"]["computed_soc"] = ComputedSoC;
+            doc["ev_state"]["evccid"] = EVCCID;
+            doc["ev_state"]["time_until_full"] = TimeUntilFull;
+#endif
+
+#if MQTT
+        doc["mqtt"]["host"] = MQTTHost;
+        doc["mqtt"]["port"] = MQTTPort;
+        doc["mqtt"]["topic_prefix"] = MQTTprefix;
+        doc["mqtt"]["username"] = MQTTuser;
+        doc["mqtt"]["password_set"] = MQTTpassword != "";
+        doc["mqtt"]["tls"] = MQTTtls;
+        if (MQTTclient.connected) {
+            doc["mqtt"]["status"] = "Connected";
+        } else {
+            doc["mqtt"]["status"] = "Disconnected";
+        }
+        doc["mqtt"]["smartevse_server"] = MQTTSmartServer;
+#endif
+        doc["ocpp"]["mode"] = OcppMode ? "Enabled" : "Disabled";
+        doc["ocpp"]["backend_url"] = OcppWsClient ? OcppWsClient->getBackendUrl() : "";
+        doc["ocpp"]["cb_id"] = OcppWsClient ? OcppWsClient->getChargeBoxId() : "";
+        doc["ocpp"]["auth_key"] = OcppWsClient ? OcppWsClient->getAuthKey() : "";
+
+        {
+            auto freevendMode = MicroOcpp::getConfigurationPublic(MO_CONFIG_EXT_PREFIX "FreeVendActive");
+            doc["ocpp"]["auto_auth"] = freevendMode && freevendMode->getBool() ? "Enabled" : "Disabled";
+            auto freevendIdTag = MicroOcpp::getConfigurationPublic(MO_CONFIG_EXT_PREFIX "FreeVendIdTag");
+            doc["ocpp"]["auto_auth_idtag"] = freevendIdTag ? freevendIdTag->getString() : "";
+        }
+
+        if (OcppWsClient && OcppWsClient->isConnected()) {
+            doc["ocpp"]["status"] = "Connected";
+        } else {
+            doc["ocpp"]["status"] = "Disconnected";
+        }
+        doc["webhook"]["enabled"] = (bool)WebhookEnabled;
+        doc["webhook"]["url"] = WebhookUrl;
+        doc["webhook"]["token_set"] = WebhookToken[0] != '\0';
+        doc["webhook"]["customer_ref"] = WebhookCustomerRef;
+        doc["webhook"]["charger_id"] = WebhookChargerId;
+        doc["webhook"]["template"] = WebhookTemplate;
+        doc["webhook"]["queue"] = (unsigned)webhookQueued();
+
+
+        doc["home_battery"]["current"] = homeBatteryCurrent;
+        doc["home_battery"]["last_update"] = homeBatteryLastUpdate;
+
+        doc["ev_meter"]["description"] = EMConfig[EVMeter.Type].Desc;
+        doc["ev_meter"]["address"] = EVMeter.Address;
+        if (EVMeter.Type == EM_HOMEWIZARD) {
+            doc["ev_meter"]["host"] = strlen(EVMeter.DeviceHostName) > 0 ? EVMeter.DeviceHostName : "Not Set";
+        }
+        doc["ev_meter"]["import_active_power"] = EVMeter.PowerMeasured; // Watt
+        if (EVMeter.Energy) //only export when not zero, because after boot it is zero = empty value
+            doc["ev_meter"]["total_wh"] = EVMeter.Energy; // Wh
+        doc["ev_meter"]["charged_wh"] = EVMeter.EnergyCharged; // Wh
+        doc["ev_meter"]["currents"]["TOTAL"] = EVMeter.Irms[0] + EVMeter.Irms[1] + EVMeter.Irms[2];
+        doc["ev_meter"]["currents"]["L1"] = EVMeter.Irms[0];
+        doc["ev_meter"]["currents"]["L2"] = EVMeter.Irms[1];
+        doc["ev_meter"]["currents"]["L3"] = EVMeter.Irms[2];
+
+        if (EVMeter.Import_active_energy) //only export when not zero, because after boot it is zero = empty value
+            doc["ev_meter"]["import_active_energy"] = EVMeter.Import_active_energy; // Wh
+        if (EVMeter.Export_active_energy) //only export when not zero, because after boot it is zero = empty value
+            doc["ev_meter"]["export_active_energy"] = EVMeter.Export_active_energy; // Wh
+
+        if (MainsMeter.Import_active_energy) //only export when not zero, because after boot it is zero = empty value
+            doc["mains_meter"]["import_active_energy"] = MainsMeter.Import_active_energy; // Wh
+        if (MainsMeter.Export_active_energy) //only export when not zero, because after boot it is zero = empty value
+            doc["mains_meter"]["export_active_energy"] = MainsMeter.Export_active_energy; // Wh
+        if (MainsMeter.Type == EM_HOMEWIZARD) {
+            doc["mains_meter"]["host"] = strlen(MainsMeter.DeviceHostName) > 0 ? MainsMeter.DeviceHostName : "Not Set";
+        }
+        if (CircuitMeter.Type) {
+            doc["circuit_meter"]["description"] = EMConfig[CircuitMeter.Type].Desc;
+            doc["circuit_meter"]["address"] = CircuitMeter.Address;
+            if (CircuitMeter.Type == EM_HOMEWIZARD) {
+                doc["circuit_meter"]["host"] = strlen(CircuitMeter.DeviceHostName) > 0 ? CircuitMeter.DeviceHostName : "Not Set";
+            }
+            doc["circuit_meter"]["currents"]["TOTAL"] = CircuitMeter.Irms[0] + CircuitMeter.Irms[1] + CircuitMeter.Irms[2];
+            doc["circuit_meter"]["currents"]["L1"] = CircuitMeter.Irms[0];
+            doc["circuit_meter"]["currents"]["L2"] = CircuitMeter.Irms[1];
+            doc["circuit_meter"]["currents"]["L3"] = CircuitMeter.Irms[2];
+        }
+
+          
+        doc["phase_currents"]["TOTAL"] = MainsMeter.Irms[0] + MainsMeter.Irms[1] + MainsMeter.Irms[2];
+        doc["phase_currents"]["L1"] = MainsMeter.Irms[0];
+        doc["phase_currents"]["L2"] = MainsMeter.Irms[1];
+        doc["phase_currents"]["L3"] = MainsMeter.Irms[2];
+        doc["phase_currents"]["last_data_update"] = phasesLastUpdate;
+        doc["phase_currents"]["original_data"]["TOTAL"] = IrmsOriginal[0] + IrmsOriginal[1] + IrmsOriginal[2];
+        doc["phase_currents"]["original_data"]["L1"] = IrmsOriginal[0];
+        doc["phase_currents"]["original_data"]["L2"] = IrmsOriginal[1];
+        doc["phase_currents"]["original_data"]["L3"] = IrmsOriginal[2];
+        
+        doc["backlight"]["timer"] = BacklightTimer;
+        doc["backlight"]["status"] = backlight;
+
+        doc["color"]["off"]["R"] = ColorOff[0];
+        doc["color"]["off"]["G"] = ColorOff[1];
+        doc["color"]["off"]["B"] = ColorOff[2];
+        doc["color"]["normal"]["R"] = ColorNormal[0];
+        doc["color"]["normal"]["G"] = ColorNormal[1];
+        doc["color"]["normal"]["B"] = ColorNormal[2];
+        doc["color"]["smart"]["R"] = ColorSmart[0];
+        doc["color"]["smart"]["G"] = ColorSmart[1];
+        doc["color"]["smart"]["B"] = ColorSmart[2];
+        doc["color"]["solar"]["R"] = ColorSolar[0];
+        doc["color"]["solar"]["G"] = ColorSolar[1];
+        doc["color"]["solar"]["B"] = ColorSolar[2];
+        doc["color"]["custom"]["R"] = ColorCustom[0];
+        doc["color"]["custom"]["G"] = ColorCustom[1];
+        doc["color"]["custom"]["B"] = ColorCustom[2];
+
+        mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n");
+        { MgChunkPrint out(c); serializeJson(doc, out); }
+        return true;
+      } else if (!memcmp("POST", hm->method.buf, hm->method.len)) {                     // if POST
+        if(request->hasParam("mqtt_update")) {
+            return false;                                                       // handled in network.cpp
+        }
+        DynamicJsonDocument doc(512); // https://arduinojson.org/v6/assistant/
+
+        if(request->hasParam("backlight")) {
+            int backlight = request->getParam("backlight")->value().toInt();
+            BacklightTimer = backlight * BACKLIGHT;
+            //not saved in NVS
+            doc["Backlight"] = backlight;
+        }
+
+        if(request->hasParam("current_min")) {
+            int current = request->getParam("current_min")->value().toInt();
+            if(current >= MIN_CURRENT && current <= 16 && LoadBl < 2) {
+                MinCurrent = current;
+                shadowPrefs.markUShort("MinCurrent", &MinCurrent);
+                doc["current_min"] = MinCurrent;
+            } else {
+                doc["current_min"] = "Value not allowed!";
+            }
+        }
+
+        if(request->hasParam("capacity_mode")) {
+            int val = request->getParam("capacity_mode")->value().toInt();
+            if (val >= 0 && val <= 3) {
+                CapacityMode = (CapacityMode_t)val;
+                shadowPrefs.markUShort("CapacityMode", &CapacityMode);
+                if (CapacityMode == CAP_DISABLED) {
+                    MaxSumMains = 0;
+                    shadowPrefs.markUShort("MaxSumMains", &MaxSumMains);
+                }
+                doc["capacity_mode"] = val;
+            }
+        }
+
+        if (request->hasParam("intervals")) {
+            static String jsonStr;
+            jsonStr = request->getParam("intervals")->value();
+            shadowPrefs.markString("intervals_json", &jsonStr);
+            SetIntervalString(jsonStr);
+        }
+
+        if(request->hasParam("current_max_sum_mains")) {
+            int current = request->getParam("current_max_sum_mains")->value().toInt();
+            if((current == 0 || (current >= 10 && current <= 600)) && LoadBl < 2) {
+                MaxSumMains = current;
+                shadowPrefs.markUShort("MaxSumMains", &MaxSumMains);
+                doc["current_max_sum_mains"] = MaxSumMains;
+            } else {
+                doc["current_max_sum_mains"] = "Value not allowed!";
+            }
+        }
+
+        if(request->hasParam("max_sum_mains_timer")) {
+            int time = request->getParam("max_sum_mains_timer")->value().toInt();
+            if(time >= 0 && time <= 60 && LoadBl < 2) {
+                MaxSumMainsTime = time;
+                shadowPrefs.markUShort("MaxSumMainsTime", &MaxSumMainsTime);
+                doc["max_sum_mains_time"] = MaxSumMainsTime;
+            } else {
+                doc["max_sum_mains_time"] = "Value not allowed!";
+            }
+        }
+
+        if(request->hasParam("disable_override_current")) {
+            setOverrideCurrent(0);
+            //not saved in NVS
+            doc["disable_override_current"] = "OK";
+        }
+
+        if(request->hasParam("custombutton")) {
+            CustomButton = request->getParam("custombutton")->value().toInt() > 0;
+            //not saved in NVS
+            doc["custombutton"] = CustomButton;
+        }
+
+        if(request->hasParam("mode")) {
+            String mode = request->getParam("mode")->value();
+
+            //first check if we have a delayed mode switch
+            if(request->hasParam("starttime")) {
+                String DelayedStartTimeStr = request->getParam("starttime")->value();
+                //string time_str = "2023-04-14T11:31";
+                if (!StoreTimeString(DelayedStartTimeStr, &DelayedStartTime)) {
+                    //parse OK
+                    if (DelayedStartTime.diff > 0)
+                        setAccess(OFF);                         //switch to OFF, we are Delayed Charging
+                    else {//we are in the past so no delayed charging
+                        DelayedStartTime.epoch2 = DELAYEDSTARTTIME;
+                        DelayedStopTime.epoch2 = DELAYEDSTOPTIME;
+                        DelayedRepeat = 0;
+                    }
+                }
+                else {
+                    //we couldn't parse the string, so we are NOT Delayed Charging
+                    DelayedStartTime.epoch2 = DELAYEDSTARTTIME;
+                    DelayedStopTime.epoch2 = DELAYEDSTOPTIME;
+                    DelayedRepeat = 0;
+                }
+
+                // so now we might have a starttime and we might be Delayed Charging
+                if (DelayedStartTime.epoch2) {
+                    //we only accept a DelayedStopTime if we have a valid DelayedStartTime
+                    if(request->hasParam("stoptime")) {
+                        String DelayedStopTimeStr = request->getParam("stoptime")->value();
+                        //string time_str = "2023-04-14T11:31";
+                        if (!StoreTimeString(DelayedStopTimeStr, &DelayedStopTime)) {
+                            //parse OK
+                            if (DelayedStopTime.diff <= 0 || DelayedStopTime.epoch2 <= DelayedStartTime.epoch2)
+                                //we are in the past or DelayedStopTime before DelayedStartTime so no DelayedStopTime
+                                DelayedStopTime.epoch2 = DELAYEDSTOPTIME;
+                        }
+                        else
+                            //we couldn't parse the string, so no DelayedStopTime
+                            DelayedStopTime.epoch2 = DELAYEDSTOPTIME;
+                        doc["stoptime"] = (DelayedStopTime.epoch2 ? DelayedStopTime.epoch2 + EPOCH2_OFFSET : 0);
+                        if(request->hasParam("repeat")) {
+                            int Repeat = request->getParam("repeat")->value().toInt();
+                            if (Repeat >= 0 && Repeat <= 1) {                                   //boundary check
+                                DelayedRepeat = Repeat;
+                                doc["repeat"] = Repeat;
+                            }
+                        }
+                    }
+
+                }
+                doc["starttime"] = (DelayedStartTime.epoch2 ? DelayedStartTime.epoch2 + EPOCH2_OFFSET : 0);
+            } else
+                DelayedStartTime.epoch2 = DELAYEDSTARTTIME;
+
+            //setMode will save all settings, so no need to save mode or delayed times here
+            switch(mode.toInt()) {
+                case 0: // OFF
+                    setAccess(OFF);
+                    break;
+                case 1:
+                    setMode(MODE_NORMAL);
+                    break;
+                case 2:
+                    setMode(MODE_SOLAR);
+                    break;
+                case 3:
+                    setMode(MODE_SMART);
+                    break;
+                case 4: // PAUSE
+                    setAccess(PAUSE);
+                    break;
+                default:
+                    mode = "Value not allowed!";
+            }
+            doc["mode"] = mode;
+        }
+
+        if(request->hasParam("enable_C2")) {
+            EnableC2 = (EnableC2_t) request->getParam("enable_C2")->value().toInt();
+            shadowPrefs.markUShort("EnableC2", &EnableC2);
+            doc["settings"]["enable_C2"] = StrEnableC2[EnableC2];
+        }
+
+        if(request->hasParam("stop_timer")) {
+            int stop_timer = request->getParam("stop_timer")->value().toInt();
+
+            if(stop_timer >= 0 && stop_timer <= 60) {
+                StopTime = stop_timer;
+                shadowPrefs.markUShort("StopTime", &StopTime);
+                doc["stop_timer"] = true;
+            } else {
+                doc["stop_timer"] = false;
+            }
+
+        }
+
+        if(Mode == MODE_NORMAL || Mode == MODE_SMART) {
+            if(request->hasParam("override_current")) {
+                int current = request->getParam("override_current")->value().toInt();
+                if (LoadBl < 2 && (current == 0 || (current >= ( MinCurrent * 10 ) && current <= ( MaxCurrent * 10 )))) { //OverrideCurrent not possible on Slave
+                    setOverrideCurrent(current);
+                    doc["override_current"] = OverrideCurrent;
+                } else {
+                    doc["override_current"] = "Value not allowed!";
+                }
+            }
+        }
+
+        if(request->hasParam("solar_start_current")) {
+            int current = request->getParam("solar_start_current")->value().toInt();
+            if(current >= 0 && current <= 48) {
+                StartCurrent = current;
+                shadowPrefs.markUShort("StartCurrent", &StartCurrent);
+                doc["solar_start_current"] = StartCurrent;
+            } else {
+                doc["solar_start_current"] = "Value not allowed!";
+            }
+        }
+
+        if(request->hasParam("solar_max_import")) {
+            int current = request->getParam("solar_max_import")->value().toInt();
+            if(current >= 0 && current <= 48) {
+                ImportCurrent = current;
+                shadowPrefs.markUShort("ImportCurrent", &ImportCurrent);
+                doc["solar_max_import"] = ImportCurrent;
+            } else {
+                doc["solar_max_import"] = "Value not allowed!";
+            }
+        }
+
+        //special section to post stuff for experimenting with an ISO15118 modem
+        if(request->hasParam("override_pwm")) {
+            int pwm = request->getParam("override_pwm")->value().toInt();
+            if (pwm == 0){
+                PILOT_DISCONNECTED;
+                CPDutyOverride = true;
+            } else if (pwm < 0){
+                PILOT_CONNECTED;
+                CPDutyOverride = false;
+                pwm = 100; // 10% until next loop, to be safe, corresponds to 6A
+            } else{
+                PILOT_CONNECTED;
+                CPDutyOverride = true;
+            }
+
+            SetCPDuty(pwm);
+            doc["override_pwm"] = pwm;
+        }
+#if MODEM
+        //allow basic plug 'n charge based on evccid
+        //if required_evccid is set to a value, SmartEVSE will only allow charging requests from said EVCCID
+        if(request->hasParam("required_evccid")) {
+            if (request->getParam("required_evccid")->value().length() <= 32) {
+                strncpy(RequiredEVCCID, request->getParam("required_evccid")->value().c_str(), sizeof(RequiredEVCCID));
+                doc["required_evccid"] = RequiredEVCCID;
+                shadowPrefs.markString("RequiredEVCCID", &RequiredEVCCID);
+            } else {
+                doc["required_evccid"] = "EVCCID too long (max 32 char)";
+            }
+        }
+#endif
+        if(request->hasParam("lcdlock")) {
+            int lock = request->getParam("lcdlock")->value().toInt();
+            if (lock >= 0 && lock <= 1) {                                   //boundary check
+                LCDlock = lock;
+                shadowPrefs.markUChar("LCDlock", &LCDlock);
+                doc["lcdlock"] = lock;
+            }
+        }
+
+        if(request->hasParam("cablelock")) {
+            int c_lock = request->getParam("cablelock")->value().toInt();
+            if (c_lock >= 0 && c_lock <= 1) {                               //boundary check
+                CableLock = c_lock;
+                shadowPrefs.markUChar("CableLock", &CableLock);
+                doc["cablelock"] = c_lock;
+            }
+        }
+
+        if(request->hasParam("ocpp_update")) {
+            if (request->getParam("ocpp_update")->value().toInt() == 1) {
+
+                if(request->hasParam("ocpp_mode")) {
+                    OcppMode = request->getParam("ocpp_mode")->value().toInt();
+                    shadowPrefs.markUChar("OcppMode", &OcppMode);
+                    doc["ocpp_mode"] = OcppMode;
+                }
+
+                if(request->hasParam("ocpp_backend_url")) {
+                    if (OcppWsClient) {
+                        OcppWsClient->setBackendUrl(request->getParam("ocpp_backend_url")->value().c_str());
+                        doc["ocpp_backend_url"] = OcppWsClient->getBackendUrl();
+                    } else {
+                        doc["ocpp_backend_url"] = "Can only update when OCPP enabled";
+                    }
+                }
+
+                if(request->hasParam("ocpp_cb_id")) {
+                    if (OcppWsClient) {
+                        OcppWsClient->setChargeBoxId(request->getParam("ocpp_cb_id")->value().c_str());
+                        doc["ocpp_cb_id"] = OcppWsClient->getChargeBoxId();
+                    } else {
+                        doc["ocpp_cb_id"] = "Can only update when OCPP enabled";
+                    }
+                }
+
+                if(request->hasParam("ocpp_auth_key")) {
+                    if (OcppWsClient) {
+                        OcppWsClient->setAuthKey(request->getParam("ocpp_auth_key")->value().c_str());
+                        doc["ocpp_auth_key"] = OcppWsClient->getAuthKey();
+                    } else {
+                        doc["ocpp_auth_key"] = "Can only update when OCPP enabled";
+                    }
+                }
+
+                if(request->hasParam("ocpp_auto_auth")) {
+                    auto freevendMode = MicroOcpp::getConfigurationPublic(MO_CONFIG_EXT_PREFIX "FreeVendActive");
+                    if (freevendMode) {
+                        freevendMode->setBool(request->getParam("ocpp_auto_auth")->value().toInt());
+                        doc["ocpp_auto_auth"] = freevendMode->getBool() ? 1 : 0;
+                    } else {
+                        doc["ocpp_auto_auth"] = "Can only update when OCPP enabled";
+                    }
+                }
+
+                if(request->hasParam("ocpp_auto_auth_idtag")) {
+                    auto freevendIdTag = MicroOcpp::getConfigurationPublic(MO_CONFIG_EXT_PREFIX "FreeVendIdTag");
+                    if (freevendIdTag) {
+                        freevendIdTag->setString(request->getParam("ocpp_auto_auth_idtag")->value().c_str());
+                        doc["ocpp_auto_auth_idtag"] = freevendIdTag->getString();
+                    } else {
+                        doc["ocpp_auto_auth_idtag"] = "Can only update when OCPP enabled";
+                    }
+                }
+
+                // Apply changes in OcppWsClient
+                if (OcppWsClient) {
+                    OcppWsClient->reloadConfigs();
+                }
+                MicroOcpp::configuration_save();
+            }
+        }
+        if(request->hasParam("webhook_update")) {
+            if (request->getParam("webhook_update")->value().toInt() == 1) {
+
+                if(request->hasParam("webhook_enabled")) {
+                    int enable = request->getParam("webhook_enabled")->value().toInt();
+                    if (enable >= 0 && enable <= 1) {                               //boundary check
+                        WebhookEnabled = enable;
+                        shadowPrefs.markUChar("WebhookEnabled", &WebhookEnabled);
+                        doc["webhook_enabled"] = WebhookEnabled;
+                    } else {
+                        doc["webhook_enabled"] = "Value not allowed!";
+                    }
+                }
+
+                if(request->hasParam("webhook_url")) {
+                    String url = request->getParam("webhook_url")->value();
+                    url.trim();
+                    if (url.length() < sizeof(WebhookUrl) && (url.length() == 0 ||
+                        url.startsWith("http://") || url.startsWith("https://"))) {
+                        strncpy(WebhookUrl, url.c_str(), sizeof(WebhookUrl));
+                        WebhookUrl[sizeof(WebhookUrl) - 1] = '\0';
+                        shadowPrefs.markString("WebhookUrl", &WebhookUrl);
+                        doc["webhook_url"] = WebhookUrl;
+                    } else {
+                        doc["webhook_url"] = "URL too long or invalid (must start with http:// or https://)";
+                    }
+                }
+
+                if(request->hasParam("webhook_token")) {
+                    String token = request->getParam("webhook_token")->value();
+                    if (token.length() < sizeof(WebhookToken)) {
+                        strncpy(WebhookToken, token.c_str(), sizeof(WebhookToken));
+                        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
+                        shadowPrefs.markString("WebhookToken", &WebhookToken);
+                        doc["webhook_token_set"] = (bool)(WebhookToken[0] != '\0');
+                    } else {
+                        doc["webhook_token"] = "Token too long (max 128 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_customer_ref")) {
+                    String ref = request->getParam("webhook_customer_ref")->value();
+                    ref.trim();
+                    if (ref.length() < sizeof(WebhookCustomerRef)) {
+                        strncpy(WebhookCustomerRef, ref.c_str(), sizeof(WebhookCustomerRef));
+                        WebhookCustomerRef[sizeof(WebhookCustomerRef) - 1] = '\0';
+                        shadowPrefs.markString("WebhookCustomerRef", &WebhookCustomerRef);
+                        doc["webhook_customer_ref"] = WebhookCustomerRef;
+                    } else {
+                        doc["webhook_customer_ref"] = "Partner customer ref too long (max 64 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_charger_id")) {
+                    String charger = request->getParam("webhook_charger_id")->value();
+                    charger.trim();
+                    if (charger.length() < sizeof(WebhookChargerId)) {
+                        strncpy(WebhookChargerId, charger.c_str(), sizeof(WebhookChargerId));
+                        WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
+                        shadowPrefs.markString("WebhookChargerId", &WebhookChargerId);
+                        doc["webhook_charger_id"] = WebhookChargerId;
+                    } else {
+                        doc["webhook_charger_id"] = "External charger ID too long (max 64 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_template")) {
+                    String tmpl = request->getParam("webhook_template")->value();
+                    if (tmpl.length() < sizeof(WebhookTemplate)) {
+                        strncpy(WebhookTemplate, tmpl.c_str(), sizeof(WebhookTemplate));
+                        WebhookTemplate[sizeof(WebhookTemplate) - 1] = '\0';
+                        shadowPrefs.markString("WebhookTemplate", &WebhookTemplate);
+                        doc["webhook_template"] = "ok";
+                    } else {
+                        doc["webhook_template"] = "Template too long (max 1024 chars)";
+                    }
+                }
+            }
+        }
+
+
+        mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n");
+        { MgChunkPrint out(c); serializeJson(doc, out); }
+        return true;
+      }
+    } else if (mg_http_match_uri(hm, "/power_day") && !memcmp("GET", hm->method.buf, hm->method.len)) {
+        // Stream JSON via HTTP chunked encoding to avoid the ~8 KB DynamicJsonDocument + serialized String
+        time_t now = time(NULL);
+        struct tm tm_info_buf;
+        struct tm *tm_info = localtime_r(&now, &tm_info_buf);
+        uint8_t i, idx = tm_info->tm_hour * (3600/CapacityPeriodSeconds) + tm_info->tm_min / (CapacityPeriodSeconds/60);
+        idx++; //go to the next time period; since PowerMeasured_Period is circular, this would be the oldest entry
+
+        mg_printf(c, "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: application/json\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n");
+        mg_http_printf_chunk(c, "{\"power_day\":[");
+        for (int x = idx; x < DAY_POINTS + idx; x++) {
+            if (x < DAY_POINTS)
+                i = x;
+            else
+                i = x - DAY_POINTS;
+
+            mg_http_printf_chunk(c, "%s{\"time\":\"%02d:%02d\",\"power\":%d}",
+                (x == idx) ? "" : ",",
+                (i * CapacityPeriodSeconds) / 3600,
+                (i * CapacityPeriodSeconds/60) % 60,
+                (int)MainsMeter.PowerMeasured_Period[i]);
+        }
+        mg_http_printf_chunk(c, "]}\r\n");
+        mg_http_printf_chunk(c, "");  // terminating empty chunk
+        return true;
+    } else if (!memcmp("POST", hm->method.buf, hm->method.len) && (
+                  mg_http_match_uri(hm, "/color_off")    ||
+                  mg_http_match_uri(hm, "/color_normal") ||
+                  mg_http_match_uri(hm, "/color_smart")  ||
+                  mg_http_match_uri(hm, "/color_solar")  ||
+                  mg_http_match_uri(hm, "/color_custom"))) {
+        // Unified handler for 5 /color_* POST endpoints. Replaces 5 copies of
+        // the same DynamicJsonDocument(200) + String + serializeJson + reply
+        // boilerplate; saves both flash and a heap alloc per click.
+        static const struct { const char *uri, *key; uint8_t *arr; } cmap[] = {
+            { "/color_off",    "off",    ColorOff },
+            { "/color_normal", "normal", ColorNormal },
+            { "/color_smart",  "smart",  ColorSmart },
+            { "/color_solar",  "solar",  ColorSolar },
+            { "/color_custom", "custom", ColorCustom },
+        };
+        const char *key = nullptr; uint8_t *arr = nullptr;
+        for (auto &m : cmap) if (mg_http_match_uri(hm, m.uri)) { key = m.key; arr = m.arr; break; }
+
+        bool ok = false;
+        if (request->hasParam("R") && request->hasParam("G") && request->hasParam("B")) {
+            int32_t R = request->getParam("R")->value().toInt();
+            int32_t G = request->getParam("G")->value().toInt();
+            int32_t B = request->getParam("B")->value().toInt();
+            if ((R >= 0 && R < 256) && (G >= 0 && G < 256) && (B >= 0 && B < 256)) {
+                arr[0] = R; arr[1] = G; arr[2] = B; ok = true;
+            }
+        }
+        if (ok) {
+            mg_http_reply(c, 200, "Content-Type: application/json\r\n",
+                "{\"color\":{\"%s\":{\"R\":%u,\"G\":%u,\"B\":%u}}}\r\n",
+                key, arr[0], arr[1], arr[2]);
+        } else {
+            mg_http_reply(c, 200, "Content-Type: application/json\r\n", "{}\r\n");
+        }
+        return true;
+    } else if (mg_http_match_uri(hm, "/currents") && !memcmp("POST", hm->method.buf, hm->method.len)) {
+        DynamicJsonDocument doc(200);
+
+        if(request->hasParam("battery_current")) {
+            if (LoadBl < 2) {
+                homeBatteryCurrent = request->getParam("battery_current")->value().toInt();
+                homeBatteryLastUpdate = time(NULL);
+                doc["battery_current"] = homeBatteryCurrent;
+            } else
+                doc["battery_current"] = "not allowed on slave";
+        }
+
+        if(MainsMeter.Type == EM_API) {
+            if(request->hasParam("L1") && request->hasParam("L2") && request->hasParam("L3")) {
+                if (LoadBl < 2) {
+                    MainsMeter.Irms[0] = request->getParam("L1")->value().toInt();
+                    MainsMeter.Irms[1] = request->getParam("L2")->value().toInt();
+                    MainsMeter.Irms[2] = request->getParam("L3")->value().toInt();
+
+                    CalcIsum();
+                    MainsMeter.setTimeout(COMM_TIMEOUT);
+                    for (int x = 0; x < 3; x++) {
+                        char key[4]; snprintf(key, sizeof(key), "L%d", x + 1);
+                        doc["original"][key] = IrmsOriginal[x];
+                        doc[key] = MainsMeter.Irms[x];
+                    }
+                    doc["TOTAL"] = Isum;
+
+                } else
+                    doc["TOTAL"] = "not allowed on slave";
+            }
+        }
+
+        mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n");
+        { MgChunkPrint out(c); serializeJson(doc, out); }
+        return true;
+    } else if (mg_http_match_uri(hm, "/ev_meter") && !memcmp("POST", hm->method.buf, hm->method.len)) {
+        DynamicJsonDocument doc(200);
+
+        if(EVMeter.Type == EM_API) {
+            if(request->hasParam("L1") && request->hasParam("L2") && request->hasParam("L3")) {
+                EVMeter.Irms[0] = request->getParam("L1")->value().toInt();
+                EVMeter.Irms[1] = request->getParam("L2")->value().toInt();
+                EVMeter.Irms[2] = request->getParam("L3")->value().toInt();
+                EVMeter.CalcImeasured();
+                EVMeter.Timeout = COMM_EVTIMEOUT;
+                for (int x = 0; x < 3; x++) {
+                    char key[4]; snprintf(key, sizeof(key), "L%d", x + 1);
+                    doc["ev_meter"]["currents"][key] = EVMeter.Irms[x];
+                }
+                doc["ev_meter"]["currents"]["TOTAL"] = EVMeter.Irms[0] + EVMeter.Irms[1] + EVMeter.Irms[2];
+            }
+
+            if(request->hasParam("import_active_energy") && request->hasParam("export_active_energy") && request->hasParam("import_active_power")) {
+
+                EVMeter.Import_active_energy = request->getParam("import_active_energy")->value().toInt();
+                EVMeter.Export_active_energy = request->getParam("export_active_energy")->value().toInt();
+                EVMeter.PowerMeasured = request->getParam("import_active_power")->value().toInt();
+                EVMeter.UpdateEnergies();
+                doc["ev_meter"]["import_active_power"] = EVMeter.PowerMeasured;
+                doc["ev_meter"]["import_active_energy"] = EVMeter.Import_active_energy;
+                doc["ev_meter"]["export_active_energy"] = EVMeter.Export_active_energy;
+                doc["ev_meter"]["total_kwh"] = EVMeter.Energy;
+                doc["ev_meter"]["charged_kwh"] = EVMeter.EnergyCharged;
+            }
+        }
+
+        mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n");
+        { MgChunkPrint out(c); serializeJson(doc, out); }
+        return true;
+
+    } else if (mg_http_match_uri(hm, "/lcd")) {
+        if (strncmp("POST", hm->method.buf, hm->method.len) == 0) {
+            if (LCDPasswordOK) {
+                const String btnName = request->getParam("button")->value();
+                const bool btnDown = request->getParam("state")->value() == "1";
+
+                // Button state bitmasks.
+                static constexpr uint8_t RIGHT_MASK = 0b100;
+                static constexpr uint8_t MIDDLE_MASK = 0b010;
+                static constexpr uint8_t LEFT_MASK = 0b001;
+                static constexpr uint8_t ALL_BUTTONS_UP = 0b111;
+                static const std::unordered_map<std::string, uint8_t> btnMasks = {
+                    {"right", RIGHT_MASK},
+                    {"middle", MIDDLE_MASK},
+                    {"left", LEFT_MASK}
+                };
+
+                xSemaphoreTake(buttonMutex, portMAX_DELAY);
+                auto it = btnMasks.find(btnName.c_str());
+                if (it != btnMasks.end()) {
+                    // Clear bits if button is pressed, set bits if up.
+                    const uint8_t mask = it->second;
+                    if (btnDown) {
+                        ButtonStateOverride = ALL_BUTTONS_UP & ~mask;
+                    } else {
+                        ButtonStateOverride = ALL_BUTTONS_UP | mask;
+                    }
+                    // Prevent stuck button in case we forget to reset to a 'down' button state.
+                    LastBtnOverrideTime = millis();
+                }
+                xSemaphoreGive(buttonMutex);
+
+                mg_http_reply(c, 200, "Content-Type: application/json\r\n",
+                    "{\"button\":{\"right\":\"%s\",\"middle\":\"%s\",\"left\":\"%s\"}}\r\n",
+                    (ButtonStateOverride & 4) ? "up" : "down",
+                    (ButtonStateOverride & 2) ? "up" : "down",
+                    (ButtonStateOverride & 1) ? "up" : "down");
+            } else {
+                // Without password all buttons appear "down" (not pressed).
+                mg_http_reply(c, 200, "Content-Type: application/json\r\n",
+                    "{\"button\":{\"right\":\"down\",\"middle\":\"down\",\"left\":\"down\"}}\r\n");
+            }
+        } else {
+            // Generate BMP image from LCD buffer (into a static buffer; no heap activity).
+            size_t bmpImageSize = 0;
+            const uint8_t *bmpImage = createImageFromGLCDBuffer(bmpImageSize);
+
+            // Start the HTTP response with chunked encoding
+            mg_printf(c,
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: image/bmp\r\n"
+                      "Connection: keep-alive\r\n"
+                      "Cache-Control: no-cache\r\n"
+                      "Transfer-Encoding: chunked\r\n"
+                      "\r\n");
+
+            // Using chunked transfer encoding to get rid of content-len + keep-alive problems.
+            mg_http_write_chunk(c, reinterpret_cast<const char *>(bmpImage), bmpImageSize);
+
+            // Send an empty chunk to signal the end of the response.
+            mg_http_write_chunk(c, "", 0);
+        }
+        return true;
+
+    } else if (mg_http_match_uri(hm, "/lcd-verify-password") && !memcmp("POST", hm->method.buf, hm->method.len)) {
+        char password[32];
+        mg_http_get_var(&hm->body, "password", password, sizeof(password));
+        LCDPasswordOK = (atoi(password) == LCDPin);
+        mg_http_reply(c, 200, "Content-Type: application/json\r\n",
+            "{\"success\":%s}\r\n", LCDPasswordOK ? "true" : "false");
+        return true;
+
+
+    } else if (mg_http_match_uri(hm, "/cablelock") && !memcmp("POST", hm->method.buf, hm->method.len)) {
+        CableLock = request->hasParam("1") ? 1 : 0;
+        mg_http_reply(c, 200, "Content-Type: application/json\r\n",
+            "{\"cablelock\":%u}\r\n", CableLock);
+        return true;
+
+    } else if (mg_http_match_uri(hm, "/rfid") && !memcmp("POST", hm->method.buf, hm->method.len)) {
+        DynamicJsonDocument doc(200);
+
+        uint8_t RFIDReader = getItemValue(MENU_RFIDREADER);
+        if (!RFIDReader) {
+            doc["rfid_status"] = "RFID reader not enabled";
+        } else if (request->hasParam("rfid")) {
+            String hexString = request->getParam("rfid")->value();
+            hexString.trim();
+
+            // Check if payload is valid hex and correct length
+            bool validHex = true;
+            for (size_t i = 0; i < hexString.length(); i++) {
+                if (!isxdigit(hexString[i])) {
+                    validHex = false;
+                    break;
+                }
+            }
+
+            if (!validHex) {
+                doc["rfid_status"] = "Invalid RFID hex string";
+            } else if (hexString.length() == 12 || hexString.length() == 14) {
+                // Parse hex string into RFID array
+                memset(RFID, 0, 8);
+
+                if (hexString.length() == 12) {
+                    // 6 byte UID (old reader format, starts at RFID[1])
+                    RFID[0] = 0x01; // Family code for old reader
+                    for (int i = 0; i < 6; i++) {
+                        RFID[i + 1] = (uint8_t)strtol(hexString.substring(i * 2, i * 2 + 2).c_str(), NULL, 16);
+                    }
+                    RFID[7] = crc8((unsigned char *)RFID, 7);
+                } else {
+                    // 7 byte UID (new reader format)
+                    for (int i = 0; i < 7; i++) {
+                        RFID[i] = (uint8_t)strtol(hexString.substring(i * 2, i * 2 + 2).c_str(), NULL, 16);
+                    }
+                    RFID[7] = crc8((unsigned char *)RFID, 7);
+                }
+
+                _LOG_A("RFID received via REST API: %s\n", hexString.c_str());
+
+                // Reset RFIDstatus so CheckRFID processes the card as new
+                RFIDstatus = 0;
+
+                // Process RFID using existing logic (whitelist check, OCPP, etc.)
+                CheckRFID();
+
+                doc["rfid"] = hexString;
+                doc["rfid_status"] = !RFIDReader ? "Not Installed" : RFIDstatus >= 8 ? "NOSTATUS" : StrRFIDStatusWeb[RFIDstatus];
+            } else {
+                doc["rfid_status"] = "Invalid RFID length";
+            }
+        } else {
+            doc["rfid_status"] = "Missing rfid parameter";
+        }
+
+        mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n");
+        { MgChunkPrint out(c); serializeJson(doc, out); }
+        return true;
+
+#if MODEM && SMARTEVSE_VERSION < 40
+    } else if (mg_http_match_uri(hm, "/ev_state") && !memcmp("POST", hm->method.buf, hm->method.len)) {
+        DynamicJsonDocument doc(200);
+
+        //State of charge posting
+        int current_soc = request->getParam("current_soc")->value().toInt();
+        int full_soc = request->getParam("full_soc")->value().toInt();
+
+        // Energy requested by car
+        int energy_request = request->getParam("energy_request")->value().toInt();
+
+        // Total energy capacity of car's battery
+        int energy_capacity = request->getParam("energy_capacity")->value().toInt();
+
+        // Update EVCCID of car
+        if (request->hasParam("evccid")) {
+            if (request->getParam("evccid")->value().length() <= 32) {
+                strncpy(EVCCID, request->getParam("evccid")->value().c_str(), sizeof(EVCCID));
+                doc["evccid"] = EVCCID;
+            }
+        }
+
+        if (full_soc >= FullSoC) // Only update if we received it, since sometimes it's there, sometimes it's not
+            FullSoC = full_soc;
+
+        if (energy_capacity >= EnergyCapacity) // Only update if we received it, since sometimes it's there, sometimes it's not
+            EnergyCapacity = energy_capacity;
+
+        if (energy_request >= EnergyRequest) // Only update if we received it, since sometimes it's there, sometimes it's not
+            EnergyRequest = energy_request;
+
+        if (current_soc >= 0 && current_soc <= 100) {
+            // We set the InitialSoC for our own calculations
+            InitialSoC = current_soc;
+
+            // We also set the ComputedSoC to allow for app integrations
+            ComputedSoC = current_soc;
+
+            // Skip waiting, charge since we have what we've got
+            if (State == STATE_MODEM_REQUEST || State == STATE_MODEM_WAIT || State == STATE_MODEM_DONE){
+                _LOG_A("Received SoC via REST. Shortcut to State Modem Done\n");
+                setState(STATE_MODEM_DONE); // Go to State B, which means in this case setting PWM
+            }
+        }
+
+        RecomputeSoC();
+
+        doc["current_soc"] = current_soc;
+        doc["full_soc"] = full_soc;
+        doc["energy_capacity"] = energy_capacity;
+        doc["energy_request"] = energy_request;
+
+        mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n");
+        { MgChunkPrint out(c); serializeJson(doc, out); }
+        return true;
+#endif
+#if MODEM && SMARTEVSE_VERSION >= 40
+    } else if (mg_http_match_uri(hm, "/ev_state") && !memcmp("GET", hm->method.buf, hm->method.len)) {
+        //this can be activated by: curl -X GET "http://smartevse-xxxx.lan/ev_state?update_ev_state=1" -d ''
+        uint8_t GetState = 0;
+        if(request->hasParam("update_ev_state")) {
+            GetState = strtol(request->getParam("update_ev_state")->value().c_str(),NULL,0);
+            if (GetState)
+                setState(STATE_MODEM_REQUEST);
+        }
+        _LOG_A("DEBUG: GetState=%u.\n", GetState);
+        mg_http_reply(c, 200, "Content-Type: application/json\r\n", "%s\r\n", ""); //json request needs json response
+        return true;
+#endif
+
+#if FAKE_RFID
+    //this can be activated by: http://smartevse-xxx.lan/debug?showrfid=1
+    } else if (mg_http_match_uri(hm, "/debug") && !memcmp("GET", hm->method.buf, hm->method.len)) {
+        if(request->hasParam("showrfid")) {
+            Show_RFID = strtol(request->getParam("showrfid")->value().c_str(),NULL,0);
+        }
+        _LOG_A("DEBUG: Show_RFID=%u.\n",Show_RFID);
+        mg_http_reply(c, 200, "Content-Type: application/json\r\n", "%s\r\n", ""); //json request needs json response
+        return true;
+#endif
+
+#if AUTOMATED_TESTING
+    //this can be activated by: http://smartevse-xxx.lan/automated_testing?current_max=100
+    //WARNING: because of automated testing, no limitations here!
+    //THAT IS DANGEROUS WHEN USED IN PRODUCTION ENVIRONMENT
+    //FOR SMARTEVSE's IN A TESTING BENCH ONLY!!!!
+    } else if (mg_http_match_uri(hm, "/automated_testing") && !memcmp("POST", hm->method.buf, hm->method.len)) {
+        if(request->hasParam("current_max")) {
+            MaxCurrent = strtol(request->getParam("current_max")->value().c_str(),NULL,0);
+        }
+        if(request->hasParam("current_main")) {
+            MaxMains = strtol(request->getParam("current_main")->value().c_str(),NULL,0);
+        }
+        if(request->hasParam("current_max_circuit")) {
+            MaxCircuit = strtol(request->getParam("current_max_circuit")->value().c_str(),NULL,0);
+        }
+        if(request->hasParam("mainsmeter")) {
+            MainsMeter.Type = strtol(request->getParam("mainsmeter")->value().c_str(),NULL,0);
+        }
+        if(request->hasParam("evmeter")) {
+            EVMeter.Type = strtol(request->getParam("evmeter")->value().c_str(),NULL,0);
+        }
+        if(request->hasParam("config")) {
+            Config = strtol(request->getParam("config")->value().c_str(),NULL,0);
+            setState(STATE_A);                                                  // so the new value will actually be read
+        }
+        if(request->hasParam("loadbl")) {
+            int LBL = strtol(request->getParam("loadbl")->value().c_str(),NULL,0);
+            ConfigureModbusMode(LBL);
+            LoadBl = LBL;
+        }
+        mg_http_reply(c, 200, "Content-Type: application/json\r\n", "%s\r\n", ""); //json request needs json response
+        return true;
+#endif
+  }
+  return false;
+}
+
+
+/*
+ * OCPP-related function definitions
+ */
+
+void ocppUpdateRfidReading(const unsigned char *uuid, size_t uuidLen) {
+    if (!uuid || uuidLen > sizeof(OcppRfidUuid)) {
+        _LOG_W("OCPP: invalid UUID\n");
+        return;
+    }
+    memcpy(OcppRfidUuid, uuid, uuidLen);
+    OcppRfidUuidLen = uuidLen;
+    OcppLastRfidUpdate = millis();
+}
+
+bool ocppIsConnectorPlugged() {
+    return OcppTrackCPvoltage >= PILOT_3V && OcppTrackCPvoltage <= PILOT_9V;
+}
+
+bool ocppHasTxNotification() {
+    return OcppDefinedTxNotification && millis() - OcppLastTxNotification <= 3000;
+}
+
+MicroOcpp::TxNotification ocppGetTxNotification() {
+    return OcppTrackTxNotification;
+}
+
+bool ocppLockingTxDefined() {
+    return OcppLockingTx != nullptr;
+}
+
+void ocppInit() {
+
+    //load OCPP library modules: Mongoose WS adapter and Core OCPP library
+
+    auto filesystem = MicroOcpp::makeDefaultFilesystemAdapter(
+            MicroOcpp::FilesystemOpt::Use_Mount_FormatOnFail // Enable FS access, mount LittleFS here, format data partition if necessary
+            );
+
+    OcppWsClient = new MicroOcpp::MOcppMongooseClient(
+            &mgr,
+            nullptr,    // OCPP backend URL (factory default)
+            nullptr,    // ChargeBoxId (factory default)
+            nullptr,    // WebSocket Basic Auth token (factory default)
+            nullptr,    // CA cert (cert string must outlive WS client)
+            filesystem);
+
+    mocpp_initialize(
+            *OcppWsClient, //WebSocket adapter for MicroOcpp
+            ChargerCredentials("SmartEVSE", "Stegen Electronics", VERSION, String(serialnr).c_str(), NULL, (char *) EMConfig[EVMeter.Type].Desc),
+            filesystem);
+
+    //setup OCPP hardware bindings
+
+    setEnergyMeterInput([] () { //Input of the electricity meter register in Wh
+        return EVMeter.Energy;
+    });
+
+    setPowerMeterInput([] () { //Input of the power meter reading in W
+        return EVMeter.PowerMeasured;
+    });
+
+    setConnectorPluggedInput([] () { //Input about if an EV is plugged to this EVSE
+        return ocppIsConnectorPlugged();
+    });
+
+    setEvReadyInput([] () { //Input if EV is ready to charge (= J1772 State C)
+        return OcppTrackCPvoltage >= PILOT_3V && OcppTrackCPvoltage <= PILOT_6V;
+    });
+
+    setEvseReadyInput([] () { //Input if EVSE allows charge (= PWM signal on)
+        return GetCurrent() > 0; //PWM is enabled
+    });
+
+    addMeterValueInput([] () {
+            return (float) (EVMeter.Irms[0] + EVMeter.Irms[1] + EVMeter.Irms[2])/10;
+        },
+        "Current.Import",
+        "A");
+
+    addMeterValueInput([] () {
+            return (float) EVMeter.Irms[0]/10;
+        },
+        "Current.Import",
+        "A",
+        nullptr, // Location defaults to "Outlet"
+        "L1");
+
+    addMeterValueInput([] () {
+            return (float) EVMeter.Irms[1]/10;
+        },
+        "Current.Import",
+        "A",
+        nullptr, // Location defaults to "Outlet"
+        "L2");
+
+    addMeterValueInput([] () {
+            return (float) EVMeter.Irms[2]/10;
+        },
+        "Current.Import",
+        "A",
+        nullptr, // Location defaults to "Outlet"
+        "L3");
+
+    addMeterValueInput([] () {
+            return (float)GetCurrent() * 0.1f;
+        },
+        "Current.Offered",
+        "A");
+
+    addMeterValueInput([] () {
+            return (float)TempEVSE;
+        },
+        "Temperature",
+        "Celsius");
+
+#if MODEM
+        addMeterValueInput([] () {
+                return (float)ComputedSoC;
+            },
+            "SoC",
+            "Percent");
+#endif
+
+    addErrorCodeInput([] () {
+        return (ErrorFlags & TEMP_HIGH) ? "HighTemperature" : (const char*)nullptr;
+    });
+
+    addErrorCodeInput([] () {
+        return ((ErrorFlags & RCM_TRIPPED) && !(ErrorFlags & RCM_TEST)) ? "GroundFailure" : (const char*)nullptr;
+    });
+
+    addErrorDataInput([] () -> MicroOcpp::ErrorData {
+        if (ErrorFlags & CT_NOCOMM) {
+            MicroOcpp::ErrorData error = "PowerMeterFailure";
+            error.info = "Communication with mains meter lost";
+            return error;
+        }
+        return nullptr;
+    });
+
+    addErrorDataInput([] () -> MicroOcpp::ErrorData {
+        if (ErrorFlags & CIRCUIT_NOCOMM) {
+            MicroOcpp::ErrorData error = "CircuitMeterFailure";
+            error.info = "Communication with circuit meter lost";
+            return error;
+        }
+        return nullptr;
+    });
+
+    addErrorDataInput([] () -> MicroOcpp::ErrorData {
+        if (ErrorFlags & EV_NOCOMM) {
+            MicroOcpp::ErrorData error = "PowerMeterFailure";
+            error.info = "Communication with EV meter lost";
+            return error;
+        }
+        return nullptr;
+    });
+
+    // If SmartEVSE load balancer is turned off, then enable OCPP Smart Charging
+    // This means after toggling LB, OCPP must be disabled and enabled for changes to become effective
+    if (!LoadBl) {
+        setSmartChargingCurrentOutput([] (float currentLimit) {
+            OcppCurrentLimit = currentLimit; // Can be negative which means that no limit is defined
+
+            // Re-evaluate charge rate and apply
+            if (!LoadBl) { // Execute only if LB is still disabled
+
+                CalcBalancedCurrent(0);
+                if (IsCurrentAvailable()) {
+                    // OCPP is the exclusive LB, clear LESS_6A error if set
+                    clearErrorFlags(LESS_6A);
+                    setChargeDelay(0);
+                }
+                if ((State == STATE_B || State == STATE_C) && !CPDutyOverride) {
+                    if (IsCurrentAvailable()) {
+                        SetCurrent(ChargeCurrent);
+                    } else {
+                        setStatePowerUnavailable();
+                    }
+                }
+            }
+        });
+    }
+
+    setOnUnlockConnectorInOut([] () -> UnlockConnectorResult {
+        // MO also stops transaction which should toggle OcppForcesLock false
+        OcppLockingTx.reset();
+        if (Lock == 0 || digitalRead(PIN_LOCK_IN) == (Lock == 2 ? 0:1 )) {
+            // Success
+            return UnlockConnectorResult_Unlocked;
+        }
+
+        // No result yet, wait (MO eventually times out)
+        return UnlockConnectorResult_Pending;
+    });
+
+    setOccupiedInput([] () -> bool {
+        // Keep Finishing state while LockingTx effectively blocks new transactions
+        if (OcppLockingTx != nullptr) return true;
+
+        // Keep connector in Finishing state briefly after transaction ends so
+        // StatusNotification "Finishing" is sent before "Available"
+        if (OcppDefinedTxNotification &&
+                OcppTrackTxNotification == MicroOcpp::TxNotification::StopTx &&
+                millis() - OcppLastTxNotification < 2000) {
+            return true;
+        }
+
+        return false;
+    });
+
+    setStopTxReadyInput([] () {
+        // Stop value synchronization: block StopTransaction for 5 seconds to give the Modbus readings some time to come through
+        return millis() - OcppStopReadingSyncTime >= 5000;
+    });
+
+    setTxNotificationOutput([] (MicroOcpp::Transaction*, MicroOcpp::TxNotification event) {
+        OcppDefinedTxNotification = true;
+        OcppTrackTxNotification = event;
+        OcppLastTxNotification = millis();
+    });
+
+    // Declare custom "ConfigureMaxCurrent" key
+    // Parameters: key name, default value, filename for persistence (optional, use CONFIGURATION_FN for default), readonly, rebootRequired, restricted
+    MicroOcpp::declareConfiguration<int>("ConfigureMaxCurrent", 16);
+
+    // Set MeterValuesSampledData to include Current.Import and Temperature in periodic meter values
+    // Note: declareConfiguration only sets the default; setString() actively updates the value
+    auto meterValuesSampledData = MicroOcpp::declareConfiguration<const char*>("MeterValuesSampledData", "");
+    meterValuesSampledData->setString("Energy.Active.Import.Register,Power.Active.Import,Current.Import,Temperature");
+
+    OcppUnlockConnectorOnEVSideDisconnect = MicroOcpp::declareConfiguration<bool>("UnlockConnectorOnEVSideDisconnect", true);
+
+    // OCPP Firmware Update: register download and install callbacks
+    auto fwService = getFirmwareService();
+    if (fwService) {
+        static volatile int OcppFwStatus; // 0=idle, 1=downloading, 2=downloaded ok, -1=download failed
+        OcppFwStatus = 0;
+
+        fwService->setOnDownload([] (const char *location) -> bool {
+            if (downloadProgress > 0) {
+                _LOG_A("OCPP FW: rejected, another update is in progress\n");
+                return false;
+            }
+            OcppFwStatus = 1;
+            _LOG_A("OCPP FW: download requested from %s\n", location);
+
+            char *url = strdup(location);
+            if (!url) {
+                OcppFwStatus = -1;
+                return false;
+            }
+
+            xTaskCreate([] (void *param) {
+                char *fwUrl = (char *)param;
+                if (forceUpdate(fwUrl, true)) {
+                    _LOG_A("OCPP FW: download and flash successful\n");
+                    OcppFwStatus = 2;
+                } else {
+                    _LOG_A("OCPP FW: download or flash failed\n");
+                    OcppFwStatus = -1;
+                }
+                free(fwUrl);
+                vTaskDelete(NULL);
+            }, "OcppFwUpdate", 4096, url, 3, NULL);
+
+            return true;
+        });
+
+        fwService->setDownloadStatusInput([] () -> MicroOcpp::DownloadStatus {
+            switch (OcppFwStatus) {
+                case 2:  return MicroOcpp::DownloadStatus::Downloaded;
+                case -1: return MicroOcpp::DownloadStatus::DownloadFailed;
+                default: return MicroOcpp::DownloadStatus::NotDownloaded;
+            }
+        });
+
+        fwService->setOnInstall([] (const char *location) -> bool {
+            _LOG_A("OCPP FW: install phase, scheduling reboot\n");
+            shouldReboot = true;
+            return true;
+        });
+
+        fwService->setInstallationStatusInput([] () -> MicroOcpp::InstallationStatus {
+            if (shouldReboot) {
+                return MicroOcpp::InstallationStatus::Installed;
+            }
+            return MicroOcpp::InstallationStatus::NotInstalled;
+        });
+    }
+
+    OcppLastOcppResponse = millis(); // Initialize OCPP-level response tracker
+
+    endTransaction(nullptr, "PowerLoss"); // If a transaction from previous power cycle is still running, abort it here
+}
+
+void ocppDeinit() {
+
+    // Record stop value for transaction manually (normally MO would wait until `mocpp_loop()`, but that's too late here)
+    if (auto& tx = getTransaction()) {
+        if (tx->getMeterStop() < 0) {
+            // Stop value not defined yet
+            tx->setMeterStop(EVMeter.Import_active_energy); // Use same reading as in `setEnergyMeterInput()`
+            tx->setStopTimestamp(getOcppContext()->getModel().getClock().now());
+        }
+    }
+
+    endTransaction(nullptr, "Other"); // If a transaction is running, shut it down forcefully. The StopTx request will be sent when OCPP runs again.
+
+    OcppUnlockConnectorOnEVSideDisconnect.reset();
+    OcppLockingTx.reset();
+    OcppForcesLock = false;
+
+    if (OcppTrackPermitsCharge) {
+        _LOG_A("OCPP unset Access_bit\n");
+        setAccess(OFF);
+    }
+
+    OcppTrackPermitsCharge = false;
+    OcppTrackAccessBit = false;
+    OcppTrackCPvoltage = PILOT_NOK;
+    OcppCurrentLimit = -1.f;
+
+    mocpp_deinitialize();
+
+    delete OcppWsClient;
+    OcppWsClient = nullptr;
+}
+
+#define OCPP_PROBE_INTERVAL   90000UL  // Send OCPP Heartbeat probe every 90 seconds
+#define OCPP_SILENCE_TIMEOUT 300000UL  // Force WS reconnect after 5 minutes without OCPP response
+
+void ocppLoop() {
+
+    if (pilot >= PILOT_3V && pilot <= PILOT_12V) {
+        OcppTrackCPvoltage = pilot;
+    }
+
+    mocpp_loop();
+
+    // OCPP-level silence detection: send periodic Heartbeat probes and track responses.
+    // WS pings/pongs keep the transport alive but don't prove OCPP message flow.
+    // If the backend stops responding to OCPP messages, force a WebSocket reconnect.
+    static unsigned long lastProbe = 0;
+    if (OcppWsClient && OcppWsClient->isConnected() && millis() - lastProbe >= OCPP_PROBE_INTERVAL) {
+        lastProbe = millis();
+        sendRequest("Heartbeat",
+            [] () -> std::unique_ptr<MicroOcpp::JsonDoc> {
+                auto doc = std::unique_ptr<MicroOcpp::JsonDoc>(new MicroOcpp::JsonDoc(JSON_OBJECT_SIZE(0)));
+                doc->to<JsonObject>();
+                return doc;
+            },
+            [] (JsonObject response) {
+                OcppLastOcppResponse = millis();
+            }
+        );
+    }
+
+    if (OcppWsClient && OcppWsClient->isConnected() && OcppLastOcppResponse &&
+            millis() - OcppLastOcppResponse >= OCPP_SILENCE_TIMEOUT) {
+        _LOG_A("OCPP backend unresponsive for %lus, forcing WebSocket reconnect\n",
+                (millis() - OcppLastOcppResponse) / 1000UL);
+        OcppLastOcppResponse = millis(); // Reset to avoid repeated rapid reconnects
+        OcppWsClient->reloadConfigs();
+    }
+
+    // handle Configuration updates
+
+    auto config = MicroOcpp::getConfigurationPublic("ConfigureMaxCurrent");
+    if (config) {
+        uint16_t current = config->getInt();
+        // Check against max and min currents, only write settings when value changes
+        if ((current >= 6) && (current <= 80) && (MaxCurrent != current)) {
+            MaxCurrent = current;
+            shadowPrefs.markUShort("MaxCurrent", &MaxCurrent);
+            // set to invalid value, so it only sets MaxCurrent once.
+            config->setInt(0);
+            MicroOcpp::configuration_save();
+        } 
+    }
+
+    //handle RFID input
+
+    if (OcppTrackLastRfidUpdate != OcppLastRfidUpdate) {
+        // New RFID card swiped
+
+        char uuidHex [2 * sizeof(OcppRfidUuid) + 1];
+        uuidHex[0] = '\0';
+        for (size_t i = 0; i < OcppRfidUuidLen; i++) {
+            snprintf(uuidHex + 2*i, 3, "%02X", OcppRfidUuid[i]);
+        }
+
+        if (OcppLockingTx) {
+            // Connector is still locked by earlier transaction
+
+            if (!strcmp(uuidHex, OcppLockingTx->getIdTag())) {
+                // Connector can be unlocked again
+                OcppLockingTx.reset();
+                endTransaction(uuidHex, "Local");
+            } // else: Connector remains blocked for now
+        } else if (getTransaction()) {
+            //OCPP lib still has transaction (i.e. transaction running or authorization pending) --> swiping card again invalidates idTag
+            endTransaction(uuidHex, "Local");
+        } else {
+            //OCPP lib has no idTag --> swiped card is used for new transaction
+            OcppLockingTx = beginTransaction(uuidHex);
+        }
+    }
+    OcppTrackLastRfidUpdate = OcppLastRfidUpdate;
+
+    // Set / unset Access_bit
+    // Allow to set Access_bit only once per OCPP transaction because other modules may override the Access_bit
+    // Doesn't apply if SmartEVSE built-in RFID store is enabled
+    if (RFIDReader == 6 || RFIDReader == 0) {
+        // RFID reader in OCPP mode or RFID fully disabled - OCPP controls Access_bit
+        if (!OcppTrackPermitsCharge && ocppPermitsCharge()) {
+            if (DelayedStartTime.epoch2 && DelayedStartTime.diff > 0) {
+                _LOG_A("OCPP: transaction authorized, delayed charging active - suspending\n");
+            } else {
+                _LOG_A("OCPP set Access_bit\n");
+                setAccess(ON);
+            }
+        } else if (AccessStatus == ON && !ocppPermitsCharge()) {
+            _LOG_A("OCPP unset Access_bit\n");
+            setAccess(OFF);
+        }
+        OcppTrackPermitsCharge = ocppPermitsCharge();
+
+        // Check if OCPP charge permission has been revoked by other module
+        // Don't end the transaction if Access is OFF due to delayed charging
+        if (OcppTrackPermitsCharge && // OCPP has set Acess_bit and still allows charge
+                AccessStatus == OFF && // Access_bit is not active anymore
+                !(DelayedStartTime.epoch2 && DelayedStartTime.diff > 0)) { // Not suspended for delayed charging
+            endTransaction(nullptr, "Other");
+        }
+    } else {
+        // Built-in RFID store enabled - OCPP does not control Access_bit, but starts transactions when Access_bit is set
+        if ((AccessStatus == ON || AccessStatus == PAUSE ) && !OcppTrackAccessBit && !getTransaction() && isOperative()) {
+            // Access_bit has been set
+            OcppTrackAccessBit = true;
+            _LOG_A("OCPP detected Access_bit set\n");
+            char buf[15];
+            if (RFID[0] == 0x01) {  // old reader 6 byte UID starts at RFID[1]
+                sprintf(buf, "%02X%02X%02X%02X%02X%02X", RFID[1], RFID[2], RFID[3], RFID[4], RFID[5], RFID[6]);
+            } else {
+                sprintf(buf, "%02X%02X%02X%02X%02X%02X%02X", RFID[0], RFID[1], RFID[2], RFID[3], RFID[4], RFID[5], RFID[6]);
+            }
+            beginTransaction_authorized(buf);
+        } else if (AccessStatus == OFF && (OcppTrackAccessBit || (getTransaction() && getTransaction()->isActive()))) {
+            // Don't end the transaction if Access is OFF due to delayed charging
+            if (!(DelayedStartTime.epoch2 && DelayedStartTime.diff > 0)) {
+                OcppTrackAccessBit = false;
+                _LOG_A("OCPP detected Access_bit unset\n");
+                char buf[15];
+                if (RFID[0] == 0x01) {  // old reader 6 byte UID starts at RFID[1]
+                    sprintf(buf, "%02X%02X%02X%02X%02X%02X", RFID[1], RFID[2], RFID[3], RFID[4], RFID[5], RFID[6]);
+                } else {
+                    sprintf(buf, "%02X%02X%02X%02X%02X%02X%02X", RFID[0], RFID[1], RFID[2], RFID[3], RFID[4], RFID[5], RFID[6]);
+                }
+                endTransaction_authorized(buf);
+            }
+        }
+    }
+
+    // Stop value synchronization: block StopTransaction for a short period as long as charging is permitted
+    if (ocppPermitsCharge()) {
+        OcppStopReadingSyncTime = millis();
+    }
+
+    auto& transaction = getTransaction(); // Common tx which OCPP is currently processing (or nullptr if no tx is ongoing)
+
+    // Check if Locking Tx has been invalidated by something other than RFID swipe
+    if (OcppLockingTx) {
+        if (OcppUnlockConnectorOnEVSideDisconnect->getBool() && !OcppLockingTx->isActive()) {
+            // No LockingTx mode configured (still, keep LockingTx until end of transaction because the config could be changed in the middle of tx)
+            OcppLockingTx.reset();
+        } else if (OcppLockingTx->isAborted()) {
+            // LockingTx hasn't successfully started
+            OcppLockingTx.reset();
+        } else if (transaction && transaction != OcppLockingTx) {
+            // Another Tx has already started
+            OcppLockingTx.reset();
+        } else if (digitalRead(PIN_LOCK_IN) == (Lock == 2 ? 0:1 ) && !OcppLockingTx->isActive()) {
+            // Connector is has been unlocked and LockingTx has already run
+            OcppLockingTx.reset();
+        } // There may be further edge cases
+    }
+
+    bool ocppLock = false;
+
+    if (transaction && transaction->isAuthorized() && (transaction->isActive() || transaction->isRunning()) && // Common tx ongoing
+            (OcppTrackCPvoltage >= PILOT_3V && OcppTrackCPvoltage <= PILOT_9V)) { // Connector plugged
+        ocppLock = true;
+    }
+
+    if (OcppLockingTx && OcppLockingTx->getStartSync().isRequested()) { // LockingTx goes beyond tx completion
+        ocppLock = true;
+    }
+
+    OcppForcesLock = ocppLock;
+
+}
+
+
+void BuzzConfirmation (void) {
+    if (!BuzzerPresent) return;
+    ledcWriteTone(6, 2637); // E7
+    ledcWrite(6, 128);      // Buzzer: 50% duty cycle
+    delay(100);
+    ledcWriteTone(6, 2794); // F7
+    delay(100);
+    ledcWriteTone(6, 3136); // G7
+    delay(100);
+    ledcWrite(6, 0);       // Buzzer off
+}
+
+
+void BuzzError (void) {
+    if (!BuzzerPresent) return;
+    ledcWriteTone(6, 3136); // G7
+    ledcWrite(6, 128);      // Buzzer: 50% duty cycle
+    delay(100);
+    ledcWriteTone(6, 2794); // F7
+    delay(100);
+    ledcWriteTone(6, 2637); // E7
+    delay(100);
+    ledcWrite(6, 0);       // Buzzer off
+}
+
+
+void setup() {
+    //detect if we are on 3.1 hardware version:
+    uint8_t chip_ver = (( *(volatile uint32_t *) 0x3ff5A00c) >> 9 ) & 7 ;       // Read chip version directly from Efuses. 0=ESP32D0WDQ6 4=ESP32U4WDH
+    // change default pins in case ESP32-MINI-1 is detected
+    if (chip_ver == 4) { //SmartEVSE hw version 3.1
+        PIN_SW_IN = PIN_SW_IN_V31;
+        PIN_ACTA = PIN_ACTA_V31;
+        PIN_ACTB = PIN_ACTB_V31;
+        PIN_RCM_FAULT = PIN_RCM_FAULT_V31;
+        PIN_RS485_RX = PIN_RS485_RX_V31;
+        pinMode(PIN_EXT_V31, INPUT);
+        pinMode(PIN_BUZZER_V31, OUTPUT);
+        digitalWrite(PIN_BUZZER_V31, LOW);
+        ledcSetup(6, 4186, 8);                      // channel 6, 4kHz, 8bit
+        ledcAttachPin(PIN_BUZZER_V31, 6);
+        BuzzerPresent = true;
+        BuzzConfirmation();
+    } else { //SmartEVSE hw version 3.0 or 4.0
+        PIN_SW_IN = PIN_SW_IN_V30;
+        PIN_ACTA = PIN_ACTA_V30;
+        PIN_ACTB = PIN_ACTB_V30;
+        PIN_RCM_FAULT = PIN_RCM_FAULT_V30;
+        PIN_RS485_RX = PIN_RS485_RX_V30;
+    }
+    ds(); // initialize OneWire32 object on use, to avoid static initialization order fiasco
+
+    pinMode(PIN_CP_OUT, OUTPUT);            // CP output
+    //pinMode(PIN_SW_IN, INPUT);            // SW Switch input, handled by OneWire32 class
+    pinMode(PIN_SSR, OUTPUT);               // SSR1 output
+    pinMode(PIN_SSR2, OUTPUT);              // SSR2 output
+    pinMode(PIN_RCM_FAULT, INPUT_PULLUP);   
+
+    // LCD pins (14, 25, 26, 33) are NOT configured yet — they are shared with
+    // the CH390D Ethernet add-on board. Probe for CH390D first, then set up
+    // the appropriate SPI device (Ethernet or LCD).
+    pinMode(PIN_LCD_RST, INPUT);           // LCD reset now INT pin
+    pinMode(PIN_IO0_B1, INPUT);             // < button
+
+    pinMode(PIN_LOCK_IN, INPUT);            // Locking Solenoid input
+    pinMode(PIN_LEDR, OUTPUT);              // Red LED output
+    pinMode(PIN_LEDG, OUTPUT);              // Green LED output
+    pinMode(PIN_LEDB, OUTPUT);              // Blue LED output
+    pinMode(PIN_ACTA, OUTPUT);              // Actuator Driver output R
+    pinMode(PIN_ACTB, OUTPUT);              // Actuator Driver output W
+    pinMode(PIN_CPOFF, OUTPUT);             // Disable CP output (active high)
+    pinMode(PIN_RS485_RX, INPUT);
+    pinMode(PIN_RS485_TX, OUTPUT);
+    pinMode(PIN_RS485_DIR, OUTPUT);
+
+    digitalWrite(PIN_LEDR, LOW);
+    digitalWrite(PIN_LEDG, LOW);
+    digitalWrite(PIN_LEDB, LOW);
+    digitalWrite(PIN_ACTA, LOW);
+    digitalWrite(PIN_ACTB, LOW);        
+    digitalWrite(PIN_SSR, LOW);             // SSR1 OFF
+    digitalWrite(PIN_SSR2, LOW);            // SSR2 OFF
+    PILOT_DISCONNECTED;                     // CP signal OFF
+
+ 
+    // Uart 0 debug/program port
+    Serial.begin(115200);
+    while (!Serial);
+    _LOG_A("SmartEVSE v3 powerup\n");
+
+    // Probe for CH390D Ethernet add-on board.
+    // Must run before any LCD pin setup — the shared SPI pins (14, 25, 26, 33)
+    // must be free for the IDF SPI driver to claim via the GPIO matrix.
+    if (ch390_detect()) {
+        _LOG_A("CH390D Ethernet detected\n");
+        ch390_eth_init();
+        // Ethernet+LCD board has a CH32V003 that controlls A0/RST/backlight/buttons
+        etherlcd_init();
+    } else {
+        // No Ethernet add-on — configure shared pins for LCD use
+        pinMode(PIN_LCD_RST, OUTPUT);           // LCD reset (GPIO 5)
+        pinMode(PIN_LCD_LED, OUTPUT);           // LCD backlight (GPIO 14)
+        digitalWrite(PIN_LCD_LED, HIGH);        // LCD Backlight ON
+        pinMode(PIN_LCD_A0_B2, OUTPUT);         // o Select button + A0 LCD (GPIO 25)
+        pinMode(PIN_LCD_SDO_B3, OUTPUT);        // > button + SDA/MOSI pin (GPIO 33)
+
+        // configure SPI connection to LCD
+        // only the SPI_SCK and SPI_MOSI pins are used
+        SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SPI_SS);
+        // the ST7567's max SPI Clock frequency is 20Mhz at 3.3V/25C
+        // We choose 10Mhz here, to reserve some room for error.
+        // SPI mode is MODE3 (Idle = HIGH, clock in on rising edge)
+        SPI.beginTransaction(SPISettings(10000000, MSBFIRST, SPI_MODE3));
+    }
+    
+
+    // The CP (control pilot) output is a fixed 1khz square-wave (+6..9v / -12v).
+    // It's pulse width varies between 10% and 96% indicating 6A-80A charging current.
+    // to detect state changes we should measure the CP signal while it's at ~5% (so 50uS after the positive pulse started)
+    // we use an i/o interrupt at the CP pin output, and a one shot timer interrupt to start the ADC conversion.
+    // would be nice if there was an easier way...
+
+    // setup timer, and one shot timer interrupt to 50us
+    timerA = timerBegin(0, 80, true);
+    timerAttachInterrupt(timerA, &onTimerA, false);
+    // we start in STATE A, with a static +12V CP signal
+    // set alarm to trigger every 1mS, and let it reload every 1ms
+    timerAlarmWrite(timerA, PWM_100, true);
+    // when PWM is active, we sample the CP pin after 5% 
+    timerAlarmEnable(timerA);
+
+
+    // Setup ADC on CP, PP and Temperature pin
+    adc1_config_width(ADC_WIDTH_BIT_10);                                    // 10 bits ADC resolution is enough
+    adc1_config_channel_atten(ADC1_CHANNEL_3, ADC_ATTEN_DB_12);             // setup the CP pin input attenuation to 11db
+    adc1_config_channel_atten(ADC1_CHANNEL_6, ADC_ATTEN_DB_6);              // setup the PP pin input attenuation to 6db
+    adc1_config_channel_atten(ADC1_CHANNEL_0, ADC_ATTEN_DB_6);              // setup the Temperature input attenuation to 6db
+
+    //Characterize the ADC at particular attentuation for each channel
+    adc_chars_CP = (esp_adc_cal_characteristics_t *) calloc(1, sizeof(esp_adc_cal_characteristics_t));
+    adc_chars_PP = (esp_adc_cal_characteristics_t *) calloc(1, sizeof(esp_adc_cal_characteristics_t));
+    adc_chars_Temperature = (esp_adc_cal_characteristics_t *) calloc(1, sizeof(esp_adc_cal_characteristics_t));
+    esp_adc_cal_value_t val_type = esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_12, ADC_WIDTH_BIT_10, 1100, adc_chars_CP);
+    esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_6, ADC_WIDTH_BIT_10, 1100, adc_chars_PP);
+    esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_6, ADC_WIDTH_BIT_10, 1100, adc_chars_Temperature);
+          
+    
+    // Setup PWM on channel 0, 1000Hz, 10 bits resolution
+    ledcSetup(CP_CHANNEL, 1000, 10);            // channel 0  => Group: 0, Channel: 0, Timer: 0
+    // setup the RGB led PWM channels
+    // as PWM channel 1 is used by the same timer as the CP timer (channel 0), we start with channel 2
+    ledcSetup(RED_CHANNEL, 5000, 8);            // R channel 2, 5kHz, 8 bit
+    ledcSetup(GREEN_CHANNEL, 5000, 8);          // G channel 3, 5kHz, 8 bit
+    ledcSetup(BLUE_CHANNEL, 5000, 8);           // B channel 4, 5kHz, 8 bit
+    if (!EthPresent) {
+        ledcSetup(LCD_CHANNEL, 5000, 8);        // LCD channel 5, 5kHz, 8 bit
+    }  // When EthPresent, backlight PWM is handled by CH32V003
+
+    // attach the channels to the GPIO to be controlled
+    ledcAttachPin(PIN_CP_OUT, CP_CHANNEL);      
+    //pinMode(PIN_CP_OUT, OUTPUT);                // Re-init the pin to output, required in order for attachInterrupt to work (2.0.2)
+                                                // not required/working on master branch..
+                                                // see https://github.com/espressif/arduino-esp32/issues/6140
+    ledcAttachPin(PIN_LEDR, RED_CHANNEL);
+    ledcAttachPin(PIN_LEDG, GREEN_CHANNEL);
+    ledcAttachPin(PIN_LEDB, BLUE_CHANNEL);
+    if (!EthPresent) {
+        ledcAttachPin(PIN_LCD_LED, LCD_CHANNEL);
+    }  // When EthPresent, PIN_LCD_LED is used as ETH_CS
+
+    SetCPDuty(1024);                            // channel 0, duty cycle 100%
+    ledcWrite(RED_CHANNEL, 255);
+    ledcWrite(GREEN_CHANNEL, 0);
+    ledcWrite(BLUE_CHANNEL, 255);
+    setLCDbacklight(0);
+
+    // Setup PIN interrupt on rising edge
+    // the timer interrupt will be reset in the ISR.
+    attachInterrupt(PIN_CP_OUT, onCPpulse, RISING);   
+   
+    // Uart 1 is used for Modbus @ 9600 8N1
+    RTUutils::prepareHardwareSerial(Serial1);
+    Serial1.begin(MODBUS_BAUDRATE, SERIAL_8N1, PIN_RS485_RX, PIN_RS485_TX);
+
+   
+    //Check type of calibration value used to characterize ADC
+    _LOG_A("Checking eFuse Vref settings: ");
+    if (val_type == ESP_ADC_CAL_VAL_EFUSE_VREF) {
+        _LOG_A_NO_FUNC("OK\n");
+    } else if (val_type == ESP_ADC_CAL_VAL_EFUSE_TP) {
+        _LOG_A_NO_FUNC("Two Point\n");
+    } else {
+        _LOG_A_NO_FUNC("not programmed!!!\n");
+    }
+
+
+    // Read all settings from non volatile memory; MQTTprefix will be overwritten if stored in NVS
+    read_settings();                                                            // initialize with default data when starting for the first time
+    validate_settings();
+    ReadRFIDlist();                                                             // Read all stored RFID's from storage
+
+    // Note that LittleFS is also used by OCPP
+    if(!LittleFS.begin(true)) {
+        _LOG_A("LittleFS Mount Failed\n");
+    }
+    // Load the persisted webhook queue and start the (non-blocking) webhook sender task
+    webhookInit();
+
+        
+    getButtonState();
+/*     * @param Buttons: < o >
+ *          Value: 1 2 4
+ *            Bit: 0:Pressed / 1:Released         */
+    // Sample middle+right button, and lock/unlock LCD buttons.
+    if (ButtonState == 1) {
+        LCDlock = !LCDlock;
+        write_settings();
+    }
+
+    BacklightTimer = BACKLIGHT;
+    GLCD_init();
+ 
+
+    // Create Task EVSEStates, that handles changes in the CP signal
+    xTaskCreate(
+        Timer10ms,      // Function that should be called
+        "Timer10ms",    // Name of the task (for debugging)
+        4096,           // Stack size (bytes)                              // printf needs atleast 1kb
+        NULL,           // Parameter to pass
+        5,              // Task priority - high
+        NULL            // Task handle
+    );
+
+
+    // Create Task 100ms Timer
+    xTaskCreate(
+        Timer100ms,     // Function that should be called
+        "Timer100ms",   // Name of the task (for debugging)
+        4608,           // Stack size (bytes)
+        NULL,           // Parameter to pass
+        3,              // Task priority - medium
+        NULL            // Task handle
+    );
+
+    // Create Task Second Timer (1000ms)
+    xTaskCreate(
+        Timer1S,        // Function that should be called
+        "Timer1S",      // Name of the task (for debugging)
+        4096,           // Stack size (bytes)                              
+        NULL,           // Parameter to pass
+        3,              // Task priority - medium
+        NULL            // Task handle
+    );
+
+    WiFiSetup();
+
+    Nr_Of_Phases_Charging = Force_Single_Phase_Charging() ? 1 : 3;              // to prevent unnecessary switching after boot
+    // Set eModbus LogLevel to 1, to suppress possible E5 errors
+    MBUlogLvl = LOG_LEVEL_CRITICAL;
+    ConfigureModbusMode(255);
+    PILOT_CONNECTED;           // CP signal ACTIVE
+
+#if DBG == 1
+    // redirect MicroOCPP messages to telnet server
+    mocpp_set_console_out([](const char* msg) {
+        Serial.print(msg);
+        if (Debug.isConnected()) Debug.print(msg);
+    });
+#endif
+
+    firmwareUpdateTimer = random(FW_UPDATE_DELAY, 0xffff);
+}
+
+
+// returns true if current and latest version can be detected correctly and if the latest version is newer then current
+// this means that ANY home compiled version, which has version format "11:20:03@Jun 17 2024", will NEVER be automatically updated!!
+// same goes for current version with an -RC extension: this will NEVER be automatically updated!
+// same goes for latest version with an -RC extension: this will NEVER be automatically updated! This situation should never occur since
+// we only update from the "stable" repo !!
+bool fwNeedsUpdate(char * version) {
+    // version NEEDS to be in the format: vx.y.z[-RCa] where x, y, z, a are digits, multiple digits are allowed.
+    // valid versions are v3.6.10   v3.17.0-RC13
+    int latest_major = 0, latest_minor = 0, latest_patch = 0, latest_rc = 0, cur_major = 0, cur_minor = 0, cur_patch = 0, cur_rc = 0;
+    int hit = sscanf(version, "v%i.%i.%i-RC%i", &latest_major, &latest_minor, &latest_patch, &latest_rc);
+    _LOG_A("Firmware version detection hit=%i, LATEST version detected=v%i.%i.%i-RC%i.\n", hit, latest_major, latest_minor, latest_patch, latest_rc);
+    int hit2 = sscanf(VERSION, "v%i.%i.%i-RC%i", &cur_major, &cur_minor, &cur_patch, &cur_rc);
+    _LOG_A("Firmware version detection hit=%i, CURRENT version detected=v%i.%i.%i-RC%i.\n", hit2, cur_major, cur_minor, cur_patch, cur_rc);
+    if (hit != 3 || hit2 != 3)                                                  // we couldnt detect simple vx.y.z version nrs, either current or latest
+        return false;
+    if (cur_major > latest_major)
+        return false;
+    if (cur_major < latest_major)
+        return true;
+    if (cur_major == latest_major) {
+        if (cur_minor > latest_minor)
+            return false;
+        if (cur_minor < latest_minor)
+            return true;
+        if (cur_minor == latest_minor)
+            return (cur_patch < latest_patch);
+    }
+    return false;
+}
+
+/**
+  * Periodically retrieves current measurements from networked energy meters
+  * and updates the meters' currents and energies.
+  *
+  * This function ensures a delay of at least 1.95 seconds between consecutive data retrieval attempts.
+  *
+  * Implementation note: the worker runs as a persistent task that blocks on a
+  * binary semaphore. homewizard_loop() just gives the semaphore every 1.95 s.
+  * This avoids ~3 KB of heap churn every 2 s from xTaskCreate/vTaskDelete.
+  */
+static SemaphoreHandle_t homewizardWakeSem = nullptr;
+
+static void homewizard_task(void *parameter) {
+    for (;;) {
+        // Block until homewizard_loop() signals it's time for another poll cycle.
+        xSemaphoreTake(homewizardWakeSem, portMAX_DELAY);
+
+    if (strlen(MainsMeter.DeviceHostName) == 0 && MainsMeter.Type == EM_HOMEWIZARD && LoadBl < 2) { //Mains Initialize
+        // Prevent existing HomeWizard P1 users from having to reconfigure their meter after updating to a version with the new HomeWizard Kwh implementation.
+        // We can remove this code after a few releases, when we are sure most users have updated at least once.
+        _LOG_A("Migrating HomeWizard P1 implementation");
+        //Old implementation just picked the first p1meter entry discovered, so we do the same here
+        const mDNSServiceEntry *service = getmDNSServiceByIndex(EM_HOMEWIZARD, String("p1meter-"), 0, true);
+        if (service != nullptr) {
+            strncpy(MainsMeter.DeviceHostName, service->HostName.c_str(), sizeof(MainsMeter.DeviceHostName));
+            MainsMeter.DeviceHostName[sizeof(MainsMeter.DeviceHostName) - 1] = '\0';
+            write_settings();
+        }
+    }
+
+    if (MainsMeter.Type == EM_HOMEWIZARD && LoadBl < 2) {
+        _LOG_A("Start HomeWizard MainsMeter reading.");
+        const auto evdata = getDataFromHomeWizard(MainsMeter.DeviceHostName, &MainsMeter.NetCurrent);
+        for (int i = 0; i < evdata.first; i++)
+            MainsMeter.Irms[i] = evdata.second[i];
+        if (evdata.first) {
+            CalcIsum();
+            MainsMeter.setTimeout(COMM_TIMEOUT);
+            MainsMeter.Import_active_energy = evdata.second[3];
+            MainsMeter.Export_active_energy = evdata.second[4];
+            MainsMeter.PowerMeasured = evdata.second[5];
+            MainsMeter.UpdateEnergies();
+            MainsMeter.UpdateCapacity();
+            _LOG_A("Updated MainsMeter with Irms: %d, %d, %d, ActiveEnergyImport: %u, ActiveEnergyExport: %u, PowerMeasured: %u.\n", evdata.second[0], evdata.second[1], evdata.second[2], evdata.second[3], evdata.second[4], evdata.second[5]);
+        }
+    }
+
+    if (CircuitMeter.Type == EM_HOMEWIZARD) {
+        _LOG_A("Start HomeWizard CircuitMeter reading.");
+        const auto evdata = getDataFromHomeWizard(CircuitMeter.DeviceHostName);
+        for (int i = 0; i < evdata.first; i++)
+            CircuitMeter.Irms[i] = evdata.second[i];
+        if (evdata.first) {
+            CircuitMeter.CalcImeasured();
+            CircuitMeter.setTimeout(COMM_TIMEOUT);
+            CircuitMeter.Import_active_energy = evdata.second[3];
+            CircuitMeter.Export_active_energy = evdata.second[4];
+            CircuitMeter.PowerMeasured = evdata.second[5];
+            CircuitMeter.UpdateEnergies();
+            _LOG_A("Updated CircuitMeter with Irms: %d, %d, %d, ActiveEnergyImport: %u, ActiveEnergyExport: %u, PowerMeasured: %u.\n", evdata.second[0], evdata.second[1], evdata.second[2], evdata.second[3], evdata.second[4], evdata.second[5]);
+        }
+    }
+
+    if (EVMeter.Type == EM_HOMEWIZARD) {
+        _LOG_A("Start HomeWizard EVMeter reading.");
+        const auto evdata = getDataFromHomeWizard(EVMeter.DeviceHostName);
+        for (int i = 0; i < evdata.first; i++)
+            EVMeter.Irms[i] = evdata.second[i];
+        if (evdata.first) {
+            EVMeter.CalcImeasured();
+            EVMeter.setTimeout(COMM_TIMEOUT);
+            EVMeter.Import_active_energy = evdata.second[3];
+            EVMeter.Export_active_energy = evdata.second[4];
+            EVMeter.PowerMeasured = evdata.second[5];
+            EVMeter.UpdateEnergies();
+            _LOG_A("Updated EVMeter with Irms: %d, %d, %d, ActiveEnergyImport: %u, ActiveEnergyExport: %u, PowerMeasured: %u.\n", evdata.second[0], evdata.second[1], evdata.second[2], evdata.second[3], evdata.second[4], evdata.second[5]);
+        }
+    }
+    } // end for(;;)
+}
+
+ void homewizard_loop() {
+    static unsigned long lastCheck_homewizard = 0;
+
+    constexpr unsigned long interval = 1950; // 1.95 seconds - With this setting there can be 5 attempts for updating the data before the 10 second Mains Meter timeout.
+    const unsigned long currentTime = millis();
+
+    if (MainsMeter.Type != EM_HOMEWIZARD &&
+            EVMeter.Type != EM_HOMEWIZARD &&
+            CircuitMeter.Type != EM_HOMEWIZARD) {
+        return;
+     }
+
+    if (currentTime - lastCheck_homewizard < interval) {
+        return;
+    }
+    lastCheck_homewizard = currentTime;
+
+    // Lazy first-time setup: create the wake semaphore and the persistent worker task.
+    // Done lazily so users without a HomeWizard meter never pay for the task at all.
+    if (homewizardWakeSem == nullptr) {
+        homewizardWakeSem = xSemaphoreCreateBinary();
+        if (homewizardWakeSem == nullptr) {
+            _LOG_A("Failed to create HomeWizard semaphore\n");
+            return;
+        }
+        if (xTaskCreate(homewizard_task, "HomeWizard", 3072, NULL, 1, NULL) != pdPASS) {
+            _LOG_A("Failed to create HomeWizard task\n");
+            vSemaphoreDelete(homewizardWakeSem);
+            homewizardWakeSem = nullptr;
+            return;
+        }
+    }
+
+    // Wake the worker; if it's still busy from the previous cycle the give is a no-op.
+    xSemaphoreGive(homewizardWakeSem);
+}
+
+void loop() {
+
+    network_loop();
+    homewizard_loop();
+    
+    static unsigned long lastCheck = 0;
+    if (millis() - lastCheck >= 1000) {
+        lastCheck = millis();
+        //this block is for non-time critical stuff that needs to run approx 1 / second
+        //printStatus:
+        _LOG_I ("STATE: %s Error: %u StartCurrent: -%i ChargeDelay: %u SolarStopTimer: %u NoCurrent: %u Imeasured: %.1f A IsetBalanced: %.1f A, MainsMeter.Timeout=%u, CircuitMeter.Timeout=%u, EVMeter.Timeout=%u.\n", getStateName(State), ErrorFlags, StartCurrent, ChargeDelay, SolarStopTimer,  NoCurrent, (float)MainsMeter.Imeasured/10, (float)IsetBalanced/10, MainsMeter.Timeout, CircuitMeter.Timeout, EVMeter.Timeout);
+        _LOG_I("L1: %.1f A L2: %.1f A L3: %.1f A Isum: %.1f A\n", (float)MainsMeter.Irms[0]/10, (float)MainsMeter.Irms[1]/10, (float)MainsMeter.Irms[2]/10, (float)Isum/10);
+
+        // check if settings need to be written
+        // and only write when enough time has passed
+        shadowPrefs.loop();
+        // Track charging sessions (plug-to-plug) and wake the webhook sender task.
+        // Runs here in the non time-critical section, never in the load balancing loops.
+        webhookService();
+
+
+         // a reboot is requested, but we kindly wait until EV is not charging
+        static uint8_t RebootDelay = 5;      
+        if (shouldReboot && State != STATE_C) {                                 //slaves in STATE_C continue charging when Master reboots
+            if (RebootDelay-- == 0) {                                           //give user some time to read any message on the webserver
+                shadowPrefs.loop(true);                                         //force write of pending NVS keys
+                ESP.restart();                                                  //use non-blocking code so network_loop() keeps working.
+            }
+        }
+
+        // TODO move this to a once a minute loop?
+        if (DelayedStartTime.epoch2 && LocalTimeSet) {
+            // Compare the times
+            time_t now = time(nullptr);             //get current local time
+            struct tm tm_start;
+            DelayedStartTime.diff = DelayedStartTime.epoch2 - (mktime(localtime_r(&now, &tm_start)) - EPOCH2_OFFSET);
+            if (DelayedStartTime.diff > 0) {
+                if (AccessStatus != OFF && (DelayedStopTime.epoch2 == 0 || DelayedStopTime.epoch2 > DelayedStartTime.epoch2))
+                    setAccess(OFF);                         //switch to OFF, we are Delayed Charging
+            }
+            else {
+                //starttime is in the past so we are NOT Delayed Charging, or we are Delayed Charging but the starttime has passed!
+                if (DelayedRepeat == 1)
+                    DelayedStartTime.epoch2 += 24 * 3600;                           //add 24 hours so we now have a new starttime
+                else
+                    DelayedStartTime.epoch2 = DELAYEDSTARTTIME;
+                setAccess(ON);
+            }
+        }
+        //only update StopTime.diff if starttime has already passed
+        if (DelayedStopTime.epoch2 && LocalTimeSet) {
+            // Compare the times
+            time_t now = time(nullptr);             //get current local time
+            struct tm tm_stop;
+            DelayedStopTime.diff = DelayedStopTime.epoch2 - (mktime(localtime_r(&now, &tm_stop)) - EPOCH2_OFFSET);
+            if (DelayedStopTime.diff <= 0) {
+                //DelayedStopTime has passed
+                if (DelayedRepeat == 1)                                         //we are on a daily repetition schedule
+                    DelayedStopTime.epoch2 += 24 * 3600;                        //add 24 hours so we now have a new starttime
+                else
+                    DelayedStopTime.epoch2 = DELAYEDSTOPTIME;
+                setAccess(OFF);                         //switch to OFF
+            }
+        }
+        //_LOG_A("DINGO: firmwareUpdateTimer just before decrement=%i.\n", firmwareUpdateTimer);
+        if (AutoUpdate && !shouldReboot) {                                      // we don't want to autoupdate if we are on the verge of rebooting
+            firmwareUpdateTimer--;
+            char version[32];
+            if (firmwareUpdateTimer == FW_UPDATE_DELAY) {                       // we now have to check for a new version
+                //timer is not reset, proceeds to 65535 which is approx 18h from now
+                if (getLatestVersion(String(String(OWNER_FACT) + "/" + String(REPO_FACT)), "", version)) {
+                    if (fwNeedsUpdate(version)) {
+                        _LOG_A("Firmware reports it needs updating, will update in %i seconds\n", FW_UPDATE_DELAY);
+                        asprintf(&downloadUrl, "%s/%s_firmware.signed.bin", FW_DOWNLOAD_PATH, OWNER_FACT); //will be freed in FirmwareUpdate() ; format: http://smartevse-3.s3.eu-west-2.amazonaws.com/SmartEVSE_firmware.signed.bin
+                    } else {
+                        _LOG_A("Firmware reports it needs NO update!\n");
+                        firmwareUpdateTimer = random(FW_UPDATE_DELAY + 36000, 0xffff);  // at least 10 hours in between checks
+                    }
+                }
+            } else if (firmwareUpdateTimer == 0) {                              // time to download & flash!
+                if (getLatestVersion(String(String(OWNER_FACT) + "/" + String(REPO_FACT)), "", version)) { // recheck version info
+                    if (fwNeedsUpdate(version)) {
+                        _LOG_A("Firmware reports it needs updating, starting update NOW!\n");
+                        asprintf(&downloadUrl, "%s/%s_firmware.signed.bin", FW_DOWNLOAD_PATH, OWNER_FACT); //will be freed in FirmwareUpdate() ; format: http://smartevse-3.s3.eu-west-2.amazonaws.com/SmartEVSE_firmware.signed.bin
+                        RunFirmwareUpdate();
+                    } else {
+                        _LOG_A("Firmware changed its mind, NOW it reports it needs NO update!\n");
+                    }
+                    //note: the firmwareUpdateTimer will decrement to 65535s so next check will be in 18hours or so....
+                }
+            }
+        } // AutoUpdate
+        /////end of non-time critical stuff
+    }
+
+    //OCPP lifecycle management
+    if (OcppMode && !getOcppContext() && NetworkConnected()) {
+        ocppInit();
+    } else if (!OcppMode && getOcppContext()) {
+        ocppDeinit();
+    }
+
+    if (OcppMode && getOcppContext()) {
+        ocppLoop();
+    }
+}
