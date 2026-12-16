@@ -35,14 +35,16 @@
 #define WEBHOOK_ENABLED_DEFAULT 0
 
 // Configuration (persisted in NVS namespace "settings", see read_settings()/write_settings()).
-// WebhookUrl is the BASE URL of the partner API (e.g. https://api.example.com);
-// the token and session endpoints are appended by webhook.cpp.
+// WebhookUrl is the FULL endpoint URL of the partner API (e.g.
+// https://api.example.com/api/partner/v1/sessions:batchPush); the JSON payload
+// is rendered from WebhookTemplate (placeholders, see webhook_core.h) and sent
+// with "Authorization: Bearer <WebhookToken>".
 extern uint8_t WebhookEnabled;                                // 0 = disabled (default), 1 = enabled
-extern char WebhookUrl[WEBHOOK_URL_MAX + 1];                  // partner API base URL (http:// or https://)
-extern char WebhookClientId[WEBHOOK_CLIENT_ID_MAX + 1];       // OAuth2 client_id
-extern char WebhookClientSecret[WEBHOOK_CLIENT_SECRET_MAX + 1]; // OAuth2 client_secret (server-to-server only)
-extern char WebhookCustomerRef[WEBHOOK_REF_MAX + 1];          // partner_customer_ref: customer this charger belongs to
-extern char WebhookChargerId[WEBHOOK_REF_MAX + 1];            // external_charger_id (empty = SE-<EVSE serial>)
+extern char WebhookUrl[WEBHOOK_URL_MAX + 1];                  // full push endpoint (http:// or https://)
+extern char WebhookToken[WEBHOOK_TOKEN_MAX + 1];               // bearer token: auth header + {{token}} in the template
+extern char WebhookCustomerRef[WEBHOOK_REF_MAX + 1];          // {{customer_ref}} in the template
+extern char WebhookChargerId[WEBHOOK_REF_MAX + 1];            // {{charger_id}} in the template (empty = SE-<EVSE serial>)
+extern char WebhookTemplate[WEBHOOK_TEMPLATE_MAX + 1];        // JSON template with {{placeholders}} (empty = default)
 
 // Call once from setup(), after LittleFS.begin()
 extern void webhookInit(void);

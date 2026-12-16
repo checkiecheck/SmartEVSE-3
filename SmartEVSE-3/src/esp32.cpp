@@ -1297,14 +1297,14 @@ void read_settings() {
         WebhookEnabled = preferences.getUChar("WebhookEnabled", WEBHOOK_ENABLED_DEFAULT);
         strncpy(WebhookUrl, preferences.getString("WebhookUrl", "").c_str(), sizeof(WebhookUrl) - 1);
         WebhookUrl[sizeof(WebhookUrl) - 1] = '\0';
-        strncpy(WebhookClientId, preferences.getString("WebhookClientId", "").c_str(), sizeof(WebhookClientId) - 1);
-        WebhookClientId[sizeof(WebhookClientId) - 1] = '\0';
-        strncpy(WebhookClientSecret, preferences.getString("WebhookClientSecret", "").c_str(), sizeof(WebhookClientSecret) - 1);
-        WebhookClientSecret[sizeof(WebhookClientSecret) - 1] = '\0';
+        strncpy(WebhookToken, preferences.getString("WebhookToken", "").c_str(), sizeof(WebhookToken) - 1);
+        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
         strncpy(WebhookCustomerRef, preferences.getString("WebhookCustomerRef", "").c_str(), sizeof(WebhookCustomerRef) - 1);
         WebhookCustomerRef[sizeof(WebhookCustomerRef) - 1] = '\0';
         strncpy(WebhookChargerId, preferences.getString("WebhookChargerId", "").c_str(), sizeof(WebhookChargerId) - 1);
         WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
+        strncpy(WebhookTemplate, preferences.getString("WebhookTemplate", WEBHOOK_DEFAULT_TEMPLATE).c_str(), sizeof(WebhookTemplate) - 1);
+        WebhookTemplate[sizeof(WebhookTemplate) - 1] = '\0';
 
         preferences.end();                                  
 
@@ -1384,10 +1384,10 @@ void write_settings(void) {
     PREFS_PUT_UCHAR_IF_CHANGED("OcppMode", OcppMode);
     PREFS_PUT_UCHAR_IF_CHANGED("WebhookEnabled", WebhookEnabled);
     PREFS_PUT_STRING_IF_CHANGED("WebhookUrl", WebhookUrl);
-    PREFS_PUT_STRING_IF_CHANGED("WebhookClientId", WebhookClientId);
-    PREFS_PUT_STRING_IF_CHANGED("WebhookClientSecret", WebhookClientSecret);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookToken", WebhookToken);
     PREFS_PUT_STRING_IF_CHANGED("WebhookCustomerRef", WebhookCustomerRef);
     PREFS_PUT_STRING_IF_CHANGED("WebhookChargerId", WebhookChargerId);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookTemplate", WebhookTemplate);
 
     _LOG_I("settings saved\n");
 
@@ -1705,10 +1705,10 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         }
         doc["webhook"]["enabled"] = (bool)WebhookEnabled;
         doc["webhook"]["url"] = WebhookUrl;
-        doc["webhook"]["client_id"] = WebhookClientId;
-        doc["webhook"]["secret_set"] = WebhookClientSecret[0] != '\0';
+        doc["webhook"]["token_set"] = WebhookToken[0] != '\0';
         doc["webhook"]["customer_ref"] = WebhookCustomerRef;
         doc["webhook"]["charger_id"] = WebhookChargerId;
+        doc["webhook"]["template"] = WebhookTemplate;
         doc["webhook"]["queue"] = (unsigned)webhookQueued();
 
 
@@ -2135,28 +2135,15 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                     }
                 }
 
-                if(request->hasParam("webhook_client_id")) {
-                    String client_id = request->getParam("webhook_client_id")->value();
-                    client_id.trim();
-                    if (client_id.length() < sizeof(WebhookClientId)) {
-                        strncpy(WebhookClientId, client_id.c_str(), sizeof(WebhookClientId));
-                        WebhookClientId[sizeof(WebhookClientId) - 1] = '\0';
-                        shadowPrefs.markString("WebhookClientId", &WebhookClientId);
-                        doc["webhook_client_id"] = WebhookClientId;
+                if(request->hasParam("webhook_token")) {
+                    String token = request->getParam("webhook_token")->value();
+                    if (token.length() < sizeof(WebhookToken)) {
+                        strncpy(WebhookToken, token.c_str(), sizeof(WebhookToken));
+                        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
+                        shadowPrefs.markString("WebhookToken", &WebhookToken);
+                        doc["webhook_token_set"] = (bool)(WebhookToken[0] != '\0');
                     } else {
-                        doc["webhook_client_id"] = "Client ID too long (max 96 chars)";
-                    }
-                }
-
-                if(request->hasParam("webhook_client_secret")) {
-                    String client_secret = request->getParam("webhook_client_secret")->value();
-                    if (client_secret.length() < sizeof(WebhookClientSecret)) {
-                        strncpy(WebhookClientSecret, client_secret.c_str(), sizeof(WebhookClientSecret));
-                        WebhookClientSecret[sizeof(WebhookClientSecret) - 1] = '\0';
-                        shadowPrefs.markString("WebhookClientSecret", &WebhookClientSecret);
-                        doc["webhook_secret_set"] = (bool)(WebhookClientSecret[0] != '\0');
-                    } else {
-                        doc["webhook_client_secret"] = "Client secret too long (max 128 chars)";
+                        doc["webhook_token"] = "Token too long (max 128 chars)";
                     }
                 }
 
@@ -2183,6 +2170,18 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                         doc["webhook_charger_id"] = WebhookChargerId;
                     } else {
                         doc["webhook_charger_id"] = "External charger ID too long (max 64 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_template")) {
+                    String tmpl = request->getParam("webhook_template")->value();
+                    if (tmpl.length() < sizeof(WebhookTemplate)) {
+                        strncpy(WebhookTemplate, tmpl.c_str(), sizeof(WebhookTemplate));
+                        WebhookTemplate[sizeof(WebhookTemplate) - 1] = '\0';
+                        shadowPrefs.markString("WebhookTemplate", &WebhookTemplate);
+                        doc["webhook_template"] = "ok";
+                    } else {
+                        doc["webhook_template"] = "Template too long (max 1024 chars)";
                     }
                 }
             }

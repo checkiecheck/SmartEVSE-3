@@ -9,8 +9,7 @@
 ;      2. 0 kWh session on plug/unplug without charging (ignored)
 ;      3. Queue persistence across a simulated restart + full ring buffer
 ;      4. HTTP 200/201/409 (dequeue) vs 5xx/timeout (backoff retry, same session_id)
-;      5. Safe defaults (disabled), the OAuth token request contract
-;         and the isolated batch push payload contract
+;      5. Safe defaults (disabled) and the configurable template render contract
 ;
 ;    Permission is hereby granted, free of charge, to any person obtaining a copy
 ;    of this software and associated documentation files (the "Software"), to deal
@@ -221,13 +220,14 @@ void test_retry_keeps_same_session_id(void) {
 // ---------------------------------------------------------------------------
 // 4b. End-to-end delivery against the mock HTTP server
 // ---------------------------------------------------------------------------
-// Partner identity used by the payload contract tests (see docs/webhook.md)
-static WebhookPartnerCfg testPartnerCfg(void) {
-    WebhookPartnerCfg pc;
-    memset(&pc, 0, sizeof(pc));
-    strcpy(pc.partner_customer_ref, "cust-123");
-    strcpy(pc.external_charger_id, "charger-456");
-    return pc;
+// Template values used by the render/delivery tests (see docs/webhook.md)
+static WebhookTemplateVars testVars(void) {
+    WebhookTemplateVars v;
+    memset(&v, 0, sizeof(v));
+    strcpy(v.token, "tok-123");
+    strcpy(v.customer_ref, "cust-123");
+    strcpy(v.charger_id, "charger-456");
+    return v;
 }
 
 void test_delivery_200_removes_from_queue(void) {
@@ -242,9 +242,9 @@ void test_delivery_200_removes_from_queue(void) {
 
     WebhookSession s;
     TEST_ASSERT_TRUE(c.peekDue(t + 4000, &s));
-    WebhookPartnerCfg pc = testPartnerCfg();
+    WebhookTemplateVars v = testVars();
     char payload[512];
-    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, &pc) > 0);
+    TEST_ASSERT_TRUE(webhook_render_template(payload, sizeof(payload), WEBHOOK_DEFAULT_TEMPLATE, &s, &v) > 0);
 
     std::string response;
     TEST_ASSERT_EQUAL(200, mockHttpPost(server.port(), "/api/session", payload, "secret", response));
@@ -282,10 +282,10 @@ void test_delivery_5xx_then_201_retries_with_same_session_id(void) {
     char payload[512];
     std::string response;
 
-    WebhookPartnerCfg pc = testPartnerCfg();
+    WebhookTemplateVars v = testVars();
     // Attempt 1 -> HTTP 500: keep the record, schedule a retry
     TEST_ASSERT_TRUE(c.peekDue(t + 200, &s));
-    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, &pc) > 0);
+    TEST_ASSERT_TRUE(webhook_render_template(payload, sizeof(payload), WEBHOOK_DEFAULT_TEMPLATE, &s, &v) > 0);
     TEST_ASSERT_EQUAL(500, mockHttpPost(server.port(), "/", payload, "", response));
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_RETRY, webhook_classify_response(500));
     c.nack(t + 200);
@@ -297,7 +297,7 @@ void test_delivery_5xx_then_201_retries_with_same_session_id(void) {
     TEST_ASSERT_TRUE(c.peekDue(later, &s));
 
     // Attempt 2 -> HTTP 201: delivered, removed from the queue
-    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, &pc) > 0);
+    TEST_ASSERT_TRUE(webhook_render_template(payload, sizeof(payload), WEBHOOK_DEFAULT_TEMPLATE, &s, &v) > 0);
     TEST_ASSERT_EQUAL(201, mockHttpPost(server.port(), "/", payload, "", response));
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_ACK, webhook_classify_response(201));
     c.ack(later);
@@ -338,10 +338,10 @@ void test_delivery_409_removes_from_queue(void) {
     server.enqueueResponse(409);   // receiver already has this session: treat as delivered
 
     WebhookSession s;
-    WebhookPartnerCfg pc = testPartnerCfg();
+    WebhookTemplateVars v = testVars();
     char payload[512];
     TEST_ASSERT_TRUE(c.peekDue(t + 200, &s));
-    TEST_ASSERT_TRUE(buildWebhookPayload(payload, sizeof(payload), &s, &pc) > 0);
+    TEST_ASSERT_TRUE(webhook_render_template(payload, sizeof(payload), WEBHOOK_DEFAULT_TEMPLATE, &s, &v) > 0);
     std::string response;
     TEST_ASSERT_EQUAL(409, mockHttpPost(server.port(), "/", payload, "", response));
     TEST_ASSERT_EQUAL(WEBHOOK_RESULT_ACK, webhook_classify_response(409));
@@ -369,21 +369,7 @@ void test_iso8601_format(void) {
     TEST_ASSERT_EQUAL_UINT32(21, webhook_format_iso8601(buf, 10, 1700000000));
 }
 
-void test_token_request_contract(void) {
-    // OAuth2 client_credentials token request body (see docs/webhook.md)
-    char req[512];
-    size_t n = buildWebhookTokenRequest(req, sizeof(req), "ptr_test_client", "psec_secret");
-    TEST_ASSERT_TRUE(n > 0 && n < sizeof(req));
-    TEST_ASSERT_EQUAL_CHAR('{', req[0]);
-    TEST_ASSERT_EQUAL_CHAR('}', req[n - 1]);
-    TEST_ASSERT_TRUE(strstr(req, "\"grant_type\":\"client_credentials\"") != NULL);
-    TEST_ASSERT_TRUE(strstr(req, "\"client_id\":\"ptr_test_client\"") != NULL);
-    TEST_ASSERT_TRUE(strstr(req, "\"client_secret\":\"psec_secret\"") != NULL);
-    // Buffer too small: returns the required size
-    TEST_ASSERT_TRUE(buildWebhookTokenRequest(NULL, 0, "ptr_test_client", "psec_secret") > n);
-}
-
-void test_build_payload_contract(void) {
+void test_template_render_contract(void) {
     WebhookSession s;
     memset(&s, 0, sizeof(s));
     strcpy(s.session_id, "SE-42-1700000000-1");
@@ -392,12 +378,12 @@ void test_build_payload_contract(void) {
     s.start_time = 1700000000;
     s.end_time = 1700003600;
 
-    WebhookPartnerCfg pc = testPartnerCfg();
+    WebhookTemplateVars v = testVars();
     char payload[512];
-    size_t n = buildWebhookPayload(payload, sizeof(payload), &s, &pc);
+    size_t n = webhook_render_template(payload, sizeof(payload), WEBHOOK_DEFAULT_TEMPLATE, &s, &v);
     TEST_ASSERT_TRUE(n > 0 && n < sizeof(payload));
 
-    // Isolated contract: every documented field is present (see docs/webhook.md)
+    // Default template contract: every documented field is present (docs/webhook.md)
     TEST_ASSERT_TRUE(strstr(payload, "\"idempotency_key\":\"SE-42-1700000000-1\"") != NULL);
     TEST_ASSERT_TRUE(strstr(payload, "\"request_id\":\"SE-42-1700000000-1\"") != NULL);
     TEST_ASSERT_TRUE(strstr(payload, "\"sessions\":[{") != NULL);
@@ -411,7 +397,48 @@ void test_build_payload_contract(void) {
     TEST_ASSERT_TRUE(strstr(payload, "\"meter_end_wh\":2500") != NULL);
 
     // Buffer too small: returns the required size
-    TEST_ASSERT_TRUE(buildWebhookPayload(NULL, 0, &s, &pc) > n);
+    TEST_ASSERT_TRUE(webhook_render_template(NULL, 0, WEBHOOK_DEFAULT_TEMPLATE, &s, &v) > n);
+}
+
+void test_template_custom_field_names(void) {
+    // A partner with different field names: just edit the template (docs/webhook.md)
+    WebhookSession s;
+    memset(&s, 0, sizeof(s));
+    strcpy(s.session_id, "SE-42-1700000000-1");
+    s.meter_start_wh = 1000;
+    s.meter_stop_wh = 2500;
+    s.start_time = 1700000000;
+    s.end_time = 1700003600;
+    WebhookTemplateVars v = testVars();
+
+    const char *tmpl = "{\"energy_kwh\":{{kwh}},\"charger\":\"{{charger_id}}\",\"party\":\"{{customer_ref}}\",\"api_id\":\"{{token}}\",\"start\":\"{{session_start}}\"}";
+    char payload[512];
+    size_t n = webhook_render_template(payload, sizeof(payload), tmpl, &s, &v);
+    TEST_ASSERT_TRUE(n > 0 && n < sizeof(payload));
+    TEST_ASSERT_TRUE(strstr(payload, "\"energy_kwh\":1.500") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"charger\":\"charger-456\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"party\":\"cust-123\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"api_id\":\"tok-123\"") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"start\":\"2023-11-14T22:13:20Z\"") != NULL);
+}
+
+void test_template_unknown_placeholder_kept(void) {
+    // Typos stay visible: unknown placeholders are copied literally
+    WebhookSession s;
+    memset(&s, 0, sizeof(s));
+    strcpy(s.session_id, "SE-42-1700000000-1");
+    s.meter_start_wh = 1000;
+    s.meter_stop_wh = 2500;
+    s.start_time = 1700000000;
+    s.end_time = 1700003600;
+    WebhookTemplateVars v = testVars();
+
+    const char *tmpl = "{\"x\":\"{{bogus}}\",\"sid\":\"{{session_id}}\"}";
+    char payload[512];
+    size_t n = webhook_render_template(payload, sizeof(payload), tmpl, &s, &v);
+    TEST_ASSERT_TRUE(n > 0 && n < sizeof(payload));
+    TEST_ASSERT_TRUE(strstr(payload, "{{bogus}}") != NULL);
+    TEST_ASSERT_TRUE(strstr(payload, "\"sid\":\"SE-42-1700000000-1\"") != NULL);
 }
 
 int runUnityTests(void) {
@@ -428,9 +455,10 @@ int runUnityTests(void) {
     RUN_TEST(test_delivery_timeout_is_kept_for_retry);
     RUN_TEST(test_delivery_409_removes_from_queue);
     RUN_TEST(test_safe_defaults_disabled);
-    RUN_TEST(test_build_payload_contract);
+    RUN_TEST(test_template_render_contract);
+    RUN_TEST(test_template_custom_field_names);
+    RUN_TEST(test_template_unknown_placeholder_kept);
     RUN_TEST(test_iso8601_format);
-    RUN_TEST(test_token_request_contract);
     return UNITY_END();
 }
 

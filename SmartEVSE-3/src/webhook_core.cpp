@@ -197,11 +197,12 @@ size_t WebhookCore::deserialize(const char *buf) {
 
 WebhookResult webhook_classify_response(int http_code) {
     // 200/201/202: delivered. 409: the receiver already has this
-    // external_session_id, which also counts as delivered.
+    // session_id, which also counts as delivered.
     if (http_code == 200 || http_code == 201 || http_code == 202 || http_code == 409) return WEBHOOK_RESULT_ACK;
     // 0 or negative: HTTPClient reports -1 for timeout/connection errors
     if (http_code <= 0 || http_code >= 500) return WEBHOOK_RESULT_RETRY;
-    // 401/403: token expired or revoked: refresh the OAuth token and retry
+    // 401/403: bad/expired bearer token: retry later with backoff (the token
+    // itself is static config, so re-authenticating here does not help)
     if (http_code == 401 || http_code == 403) return WEBHOOK_RESULT_RETRY;
     // Other client errors (400, 404, ...) are permanent: retrying will not help
     return WEBHOOK_RESULT_DROP;
@@ -232,72 +233,98 @@ size_t webhook_format_iso8601(char *buf, size_t buf_len, uint32_t epoch) {
     return n ? n : 0;
 }
 
-size_t buildWebhookPayload(char *buf, size_t buf_len, const WebhookSession *session, const WebhookPartnerCfg *partner) {
-    // Isolated payload contract (see also docs/webhook.md):
-    //   POST /api/partner/v1/sessions:batchPush
-    //   {
-    //     "idempotency_key": "<session_id>",       <- stable across retries
-    //     "request_id": "<session_id>",
-    //     "sessions": [{
-    //       "partner_customer_ref": "<cfg>",       <- configured customer of this charger
-    //       "external_charger_id": "<cfg>",        <- configured charger identity
-    //       "external_session_id": "<session_id>",
-    //       "session_start": "2026-05-01T08:00:00Z",<- ISO 8601 UTC
-    //       "session_end":   "2026-05-01T10:30:00Z",
-    //       "kwh": 18.42,                          <- meter delta in kWh
-    //       "meter_start_wh": 10000,               <- EVMeter.Import_active_energy (Wh)
-    //       "meter_end_wh": 28420
-    //     }]
-    //   }
-    if (!session) return 0;
+// Resolve one placeholder to its replacement text.
+// Returns the replacement length; when out != NULL the text is also written
+// (at most out_cap-1 chars + NUL). Unknown names return the raw placeholder.
+static size_t webhook_placeholder(const char *name, size_t name_len,
+                                    const WebhookSession *s, const WebhookTemplateVars *v,
+                                    char *out, size_t out_cap) {
+    char tmp[32];
+    const char *val = NULL;
+    size_t val_len = 0;
 
-    char start_iso[24], end_iso[24];
-    if (webhook_format_iso8601(start_iso, sizeof(start_iso), session->start_time) == 0) return 0;
-    if (webhook_format_iso8601(end_iso, sizeof(end_iso), session->end_time) == 0) return 0;
+    if (name_len == 10 && strncmp(name, "session_id", 10) == 0) {
+        val = s->session_id; val_len = strlen(s->session_id);
+    } else if (name_len == 12 && strncmp(name, "customer_ref", 12) == 0) {
+        val = v ? v->customer_ref : ""; val_len = strlen(val);
+    } else if (name_len == 10 && strncmp(name, "charger_id", 10) == 0) {
+        val = v ? v->charger_id : ""; val_len = strlen(val);
+    } else if (name_len == 5 && strncmp(name, "token", 5) == 0) {
+        val = v ? v->token : ""; val_len = strlen(val);
+    } else if (name_len == 13 && strncmp(name, "session_start", 13) == 0) {
+        val_len = webhook_format_iso8601(tmp, sizeof(tmp), s->start_time);
+        val = tmp;
+    } else if (name_len == 11 && strncmp(name, "session_end", 11) == 0) {
+        val_len = webhook_format_iso8601(tmp, sizeof(tmp), s->end_time);
+        val = tmp;
+    } else if (name_len == 3 && strncmp(name, "kwh", 3) == 0) {
+        double kwh = (double)(s->meter_stop_wh - s->meter_start_wh) / 1000.0;
+        int n = snprintf(tmp, sizeof(tmp), "%.3f", kwh);
+        val_len = (n > 0) ? (size_t)n : 0;
+        val = tmp;
+    } else if (name_len == 14 && strncmp(name, "meter_start_wh", 14) == 0) {
+        int n = snprintf(tmp, sizeof(tmp), "%ld", (long)s->meter_start_wh);
+        val_len = (n > 0) ? (size_t)n : 0;
+        val = tmp;
+    } else if (name_len == 12 && strncmp(name, "meter_end_wh", 12) == 0) {
+        int n = snprintf(tmp, sizeof(tmp), "%ld", (long)s->meter_stop_wh);
+        val_len = (n > 0) ? (size_t)n : 0;
+        val = tmp;
+    } else {
+        // Unknown placeholder: copy it literally (typo stays visible)
+        if (out && out_cap > 2 + name_len + 2) {
+            out[0] = '{'; out[1] = '{';
+            memcpy(out + 2, name, name_len);
+            out[2 + name_len] = '}'; out[3 + name_len] = '}';
+            out[4 + name_len] = '\0';
+        }
+        return 2 + name_len + 2;
+    }
 
-    const char *customer_ref = partner ? partner->partner_customer_ref : "";
-    const char *charger_id  = partner ? partner->external_charger_id : "";
-
-    double kwh = (double)(session->meter_stop_wh - session->meter_start_wh) / 1000.0;
-
-    char body[640];
-    int n = snprintf(body, sizeof(body),
-        "{"
-        "\"idempotency_key\":\"%s\","
-        "\"request_id\":\"%s\","
-        "\"sessions\":[{"
-        "\"partner_customer_ref\":\"%s\","
-        "\"external_charger_id\":\"%s\","
-        "\"external_session_id\":\"%s\","
-        "\"session_start\":\"%s\","
-        "\"session_end\":\"%s\","
-        "\"kwh\":%.3f,"
-        "\"meter_start_wh\":%ld,"
-        "\"meter_end_wh\":%ld"
-        "}]}",
-        session->session_id, session->session_id,
-        customer_ref, charger_id, session->session_id,
-        start_iso, end_iso, kwh,
-        (long)session->meter_start_wh, (long)session->meter_stop_wh);
-
-    if (n < 0 || n >= (int)sizeof(body)) return 0;   // truncated: schema grew beyond the buffer
-    size_t need = (size_t)n;
-    if (!buf || buf_len <= need) return need + 1;    // caller must retry with a larger buffer
-    memcpy(buf, body, need + 1);
-    return need;
+    if (out && out_cap) {
+        size_t n = (val_len < out_cap - 1) ? val_len : out_cap - 1;
+        memcpy(out, val, n);
+        out[n] = '\0';
+    }
+    return val_len;
 }
 
-size_t buildWebhookTokenRequest(char *buf, size_t buf_len, const char *client_id, const char *client_secret) {
-    // Isolated OAuth2 client_credentials request contract:
-    //   POST /api/partner/v1/token
-    //   {"grant_type":"client_credentials","client_id":"...","client_secret":"..."}
-    char body[512];
-    int n = snprintf(body, sizeof(body),
-        "{\"grant_type\":\"client_credentials\",\"client_id\":\"%s\",\"client_secret\":\"%s\"}",
-        client_id ? client_id : "", client_secret ? client_secret : "");
-    if (n < 0 || n >= (int)sizeof(body)) return 0;
-    size_t need = (size_t)n;
-    if (!buf || buf_len <= need) return need + 1;
-    memcpy(buf, body, need + 1);
-    return need;
+size_t webhook_render_template(char *buf, size_t buf_len, const char *tmpl,
+                               const WebhookSession *session, const WebhookTemplateVars *vars) {
+    if (!tmpl || !session) return 0;
+
+    // Pass 1: compute the needed size (including NUL)
+    size_t need = 1;
+    for (const char *p = tmpl; *p; ) {
+        if (p[0] == '{' && p[1] == '{') {
+            const char *e = strstr(p + 2, "}}");
+            if (e) {
+                need += webhook_placeholder(p + 2, (size_t)(e - (p + 2)), session, vars, NULL, 0);
+                p = e + 2;
+                continue;
+            }
+        }
+        need++;
+        p++;
+    }
+
+    if (!buf || buf_len < need) return need;
+
+    // Pass 2: write (pass 1 proved everything fits, so write straight into o)
+    char *o = buf;
+    for (const char *p = tmpl; *p; ) {
+        if (p[0] == '{' && p[1] == '{') {
+            const char *e = strstr(p + 2, "}}");
+            if (e) {
+                size_t cap = (size_t)((buf + buf_len) - o);   // includes room for the NUL
+                size_t n = webhook_placeholder(p + 2, (size_t)(e - (p + 2)), session, vars, o, cap);
+                o += n;
+                p = e + 2;
+                continue;
+            }
+        }
+        *o++ = *p++;
+    }
+    *o = '\0';
+    return (size_t)(o - buf);
 }

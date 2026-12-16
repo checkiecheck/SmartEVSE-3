@@ -7,6 +7,10 @@
 ;    the PlatformIO `native` environment (see test/test_webhook/).
 ;    The ESP32 glue lives in webhook.h / webhook.cpp.
 ;
+;    The JSON payload is rendered from a configurable template
+;    (WEBHOOK_DEFAULT_TEMPLATE, placeholders like {{session_id}}), so the
+;    field names and structure can be adapted per partner API.
+;
 ;    Permission is hereby granted, free of charge, to any person obtaining a copy
 ;    of this software and associated documentation files (the "Software"), to deal
 ;    in the Software without restriction, including without limitation the rights
@@ -40,9 +44,28 @@
 
 #define WEBHOOK_ID_MAX      48
 #define WEBHOOK_URL_MAX     192
-#define WEBHOOK_CLIENT_ID_MAX     96
-#define WEBHOOK_CLIENT_SECRET_MAX 128
+#define WEBHOOK_TOKEN_MAX   128
 #define WEBHOOK_REF_MAX     64
+
+// The JSON payload template is configurable (per partner API). Placeholders are
+// written as {{name}}; see webhook_render_template() for the supported names.
+#define WEBHOOK_TEMPLATE_MAX 1024
+
+// Default template: the partner batch-push schema. Prefilled in the web UI,
+// so a partner with different field names only has to edit the template.
+#define WEBHOOK_DEFAULT_TEMPLATE \
+    "{\"idempotency_key\":\"{{session_id}}\"," \
+    "\"request_id\":\"{{session_id}}\"," \
+    "\"sessions\":[{" \
+    "\"partner_customer_ref\":\"{{customer_ref}}\"," \
+    "\"external_charger_id\":\"{{charger_id}}\"," \
+    "\"external_session_id\":\"{{session_id}}\"," \
+    "\"session_start\":\"{{session_start}}\"," \
+    "\"session_end\":\"{{session_end}}\"," \
+    "\"kwh\":{{kwh}}," \
+    "\"meter_start_wh\":{{meter_start_wh}}," \
+    "\"meter_end_wh\":{{meter_end_wh}}" \
+    "}]}"
 
 // Exponential backoff: first retry after 30 s, doubling per attempt, capped at 1 hour
 #define WEBHOOK_BACKOFF_BASE_S   30u
@@ -59,12 +82,13 @@ struct WebhookSession {
     uint32_t next_retry;                   // epoch seconds after which a retry is allowed
 };
 
-// Partner API identity, configured once via the web UI (see webhook.h for the
-// backing globals). partner_customer_ref identifies the customer this charger
-// belongs to; external_charger_id identifies the charger itself.
-struct WebhookPartnerCfg {
-    char partner_customer_ref[WEBHOOK_REF_MAX];
-    char external_charger_id[WEBHOOK_REF_MAX];
+// Values that can be referenced from the payload template.
+// token is the bearer token: sent as Authorization header AND available as
+// {{token}} in the template, so the partner API can use it as an ID field.
+struct WebhookTemplateVars {
+    char token[WEBHOOK_TOKEN_MAX];        // bearer token (auth + optional ID)
+    char customer_ref[WEBHOOK_REF_MAX];   // {{customer_ref}}
+    char charger_id[WEBHOOK_REF_MAX];     // {{charger_id}} (caller fills the SE-<serial> fallback)
 };
 
 // Classification of an HTTP delivery attempt.
@@ -138,17 +162,17 @@ uint32_t webhook_backoff_seconds(uint8_t attempts);
 // needed (including NUL) when buf is NULL or too small (21 bytes are enough).
 size_t webhook_format_iso8601(char *buf, size_t buf_len, uint32_t epoch);
 
-// Isolated JSON payload contract: the ONLY place where the partner API schema
-// is defined. One completed session is pushed as a single-element batch to
-// POST /api/partner/v1/sessions:batchPush. The session_id doubles as
-// idempotency_key and request_id so retries with the same session_id are
-// deduplicated by the receiver.
+// Render the JSON payload from a template with {{placeholder}} substitution.
+// Supported placeholders:
+//   {{session_id}} {{customer_ref}} {{charger_id}} {{token}}
+//   {{session_start}} {{session_end}}   (ISO 8601 UTC)
+//   {{kwh}} {{meter_start_wh}} {{meter_end_wh}}   (numbers, unquoted)
+// Unknown placeholders are copied literally (so typos stay visible).
+// The session_id doubles as idempotency_key/request_id so retries with the same
+// session_id are deduplicated by the receiver.
 // Returns the number of bytes written (excluding NUL), or the number of bytes
-// needed (including NUL) when buf is NULL or too small.
-size_t buildWebhookPayload(char *buf, size_t buf_len, const WebhookSession *session, const WebhookPartnerCfg *partner);
-
-// Isolated contract for the OAuth2 client_credentials token request body
-// (POST /api/partner/v1/token). Same return semantics as buildWebhookPayload.
-size_t buildWebhookTokenRequest(char *buf, size_t buf_len, const char *client_id, const char *client_secret);
+// needed (including NUL) when buf is NULL or too small. Returns 0 on bad args.
+size_t webhook_render_template(char *buf, size_t buf_len, const char *tmpl,
+                               const WebhookSession *session, const WebhookTemplateVars *vars);
 
 #endif
