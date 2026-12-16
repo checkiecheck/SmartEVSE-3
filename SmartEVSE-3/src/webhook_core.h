@@ -157,6 +157,11 @@ WebhookResult webhook_classify_response(int http_code);
 // Backoff delay in seconds for the given attempt number (1 = first retry).
 uint32_t webhook_backoff_seconds(uint8_t attempts);
 
+// URL validation for the push endpoint: only https:// is accepted (the partner
+// contract requires TLS, verified on the ESP32 against a pinned root CA, see
+// webhook.cpp). Empty/NULL/too-long/non-https URLs are rejected.
+bool webhook_url_valid(const char *url);
+
 // Format an epoch value as an ISO 8601 UTC timestamp ("2026-05-01T08:00:00Z").
 // Returns the number of bytes written (excluding NUL), or the number of bytes
 // needed (including NUL) when buf is NULL or too small (21 bytes are enough).

@@ -33,10 +33,24 @@ Idempotency-Key: <session_id>
 X-Request-ID: <session_id>
 ```
 
-De token wordt dus als header meegestuurd, en is ademÃ¡s beschikbaar als
+De token wordt dus als header meegestuurd, en is además beschikbaar als
 `{{token}}` in de payload-template, zodat de partner API hem ook als
 identificatieveld (ID) kan gebruiken. Er is geen OAuth-flow: bij 401/403 wordt
 de sessie met backoff opnieuw geprobeerd (het token is statische config).
+
+## Transport: HTTPS only (Amazon Root CA 1)
+
+Het contract vereist **HTTPS** (AWS ACM-certificaat). Daarom:
+
+- `webhook_url` accepteert alleen `https://`-URL's (`webhook_url_valid()` in de
+  core; `http://` wordt geweigerd in de settings-API en web UI).
+- Elke verbinding verifieert het servercertificaat tegen de gepinde
+  **Amazon Root CA 1** (`WEBHOOK_ROOT_CA` in `webhook.cpp`,
+  `WiFiClientSecure::setCACert`). Er is dus geen "insecure" fallback.
+- Vóór de eerste verzending wacht de zend-taak op een geldige **NTP-tijdsync**
+  (`LocalTimeSet`), zodat `session_start`/`session_end` als ISO-8601 UTC
+  (bijv. `2026-05-01T08:00:00Z`) kloppen. Dit geldt ook voor sessies die na een
+  reboot uit de queue worden hersteld.
 
 ## Payload: configureerbaar JSON-template
 
@@ -58,11 +72,11 @@ Beschikbare placeholders:
 | `{{charger_id}}` | `webhook_charger_id` (leeg = `SE-<EVSE-serienummer>`) |
 | `{{session_start}}` / `{{session_end}}` | ISO 8601 UTC, bijv. `2026-05-01T08:00:00Z` |
 | `{{kwh}}` | energie van de sessie in kWh, 3 decimalen (bijv. `18.420`) |
-| `{{meter_start_wh}}` / `{{meter_end_wh}}` | `EVMeter.Import_active_energy` in Wh |
+| `{{meter_start_wh}}` / `{{meter_end_wh}}` | **verplicht** (MID-meterketen-controle): cumulatieve `EVMeter.Import_active_energy` in Wh bij in-/uitpluggen |
 
 Onbekende placeholders (typo's) worden letterlijk overgenomen. Let op: `{{kwh}}`
 en de meter-velden zijn getallen en horen in de template zonder aanhalingstekens
-te staan; tekstvelden juist mÃ©t aanhalingstekens. Een leeg template-veld gebruikt
+te staan; tekstvelden juist mét aanhalingstekens. Een leeg template-veld gebruikt
 het standaard schema.
 
 - `session_id` is stabiel over alle retry-pogingen heen; de ontvangende API kan
@@ -70,14 +84,16 @@ het standaard schema.
 - Sessies met 0 kWh (meterStop <= meterStart) worden niet gepusht.
 
 **Succes = HTTP 202** (batch geaccepteerd). 200/201/409 worden ook als succes
-geclassificeerd (409 = sessie bestaat al bij de ontvanger).
+geclassificeerd: **201 = sessie nieuw aangemaakt, 200 = sessie was al bekend**
+(idempotente retry), 409 = sessie bestaat al bij de ontvanger. In alle gevallen
+is de session_id identiek, zodat de ontvanger kan dedupliceren.
 
 ## Instellingen (web UI / settings API)
 
 | Instelling | Max | Betekenis |
 | --- | --- | --- |
 | `webhook_enabled` | 0/1 | feature aan/uit, default 0 (uit) |
-| `webhook_url` | 192 | volledige endpoint-URL, bijv. `https://api.example.com/api/partner/v1/sessions:batchPush` |
+| `webhook_url` | 192 | volledige endpoint-URL, **alleen `https://`** (TLS vs Amazon Root CA 1), bijv. `https://api.example.com/api/partner/v1/sessions:batchPush` |
 | `webhook_token` | 128 | bearer token (header + `{{token}}`); niet uitleesbaar, alleen `token_set`-status |
 | `webhook_customer_ref` | 64 | `{{customer_ref}}`: de klant waar deze lader bij hoort |
 | `webhook_charger_id` | 64 | `{{charger_id}}`; leeg = `SE-<EVSE-serienummer>` |

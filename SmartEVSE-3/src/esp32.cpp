@@ -879,7 +879,7 @@ void SetupMQTTClient() {
     MQTTclient.announce("WiFi RSSI",  "sensor",
         ", \"entity_category\":\"diagnostic\", \"device_class\":\"signal_strength\", \"unit_of_measurement\":\"dBm\", \"state_class\":\"measurement\"");
     MQTTclient.announce("ESP Temp",   "sensor",
-        ", \"entity_category\":\"diagnostic\", \"device_class\":\"temperature\", \"unit_of_measurement\":\"Â°C\", \"state_class\":\"measurement\"");
+        ", \"entity_category\":\"diagnostic\", \"device_class\":\"temperature\", \"unit_of_measurement\":\"°C\", \"state_class\":\"measurement\"");
     MQTTclient.announce("ESP Uptime", "sensor",
         ", \"entity_category\":\"diagnostic\", \"device_class\":\"duration\", \"unit_of_measurement\":\"s\", \"state_class\":\"measurement\", \"entity_registry_enabled_default\":\"False\"");
 
@@ -2125,13 +2125,13 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                     String url = request->getParam("webhook_url")->value();
                     url.trim();
                     if (url.length() < sizeof(WebhookUrl) && (url.length() == 0 ||
-                        url.startsWith("http://") || url.startsWith("https://"))) {
+                        webhook_url_valid(url.c_str()))) {
                         strncpy(WebhookUrl, url.c_str(), sizeof(WebhookUrl));
                         WebhookUrl[sizeof(WebhookUrl) - 1] = '\0';
                         shadowPrefs.markString("WebhookUrl", &WebhookUrl);
                         doc["webhook_url"] = WebhookUrl;
                     } else {
-                        doc["webhook_url"] = "URL too long or invalid (must start with http:// or https://)";
+                        doc["webhook_url"] = "URL too long or invalid (https:// only, TLS verified against Amazon Root CA 1)";
                     }
                 }
 
@@ -3152,7 +3152,7 @@ void setup() {
     pinMode(PIN_SSR2, OUTPUT);              // SSR2 output
     pinMode(PIN_RCM_FAULT, INPUT_PULLUP);   
 
-    // LCD pins (14, 25, 26, 33) are NOT configured yet â they are shared with
+    // LCD pins (14, 25, 26, 33) are NOT configured yet — they are shared with
     // the CH390D Ethernet add-on board. Probe for CH390D first, then set up
     // the appropriate SPI device (Ethernet or LCD).
     pinMode(PIN_LCD_RST, INPUT);           // LCD reset now INT pin
@@ -3185,7 +3185,7 @@ void setup() {
     _LOG_A("SmartEVSE v3 powerup\n");
 
     // Probe for CH390D Ethernet add-on board.
-    // Must run before any LCD pin setup â the shared SPI pins (14, 25, 26, 33)
+    // Must run before any LCD pin setup — the shared SPI pins (14, 25, 26, 33)
     // must be free for the IDF SPI driver to claim via the GPIO matrix.
     if (ch390_detect()) {
         _LOG_A("CH390D Ethernet detected\n");
@@ -3193,7 +3193,7 @@ void setup() {
         // Ethernet+LCD board has a CH32V003 that controlls A0/RST/backlight/buttons
         etherlcd_init();
     } else {
-        // No Ethernet add-on â configure shared pins for LCD use
+        // No Ethernet add-on — configure shared pins for LCD use
         pinMode(PIN_LCD_RST, OUTPUT);           // LCD reset (GPIO 5)
         pinMode(PIN_LCD_LED, OUTPUT);           // LCD backlight (GPIO 14)
         digitalWrite(PIN_LCD_LED, HIGH);        // LCD Backlight ON

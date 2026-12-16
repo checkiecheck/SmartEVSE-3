@@ -369,6 +369,24 @@ void test_iso8601_format(void) {
     TEST_ASSERT_EQUAL_UINT32(21, webhook_format_iso8601(buf, 10, 1700000000));
 }
 
+// ---------------------------------------------------------------------------
+// URL validation: the partner contract requires HTTPS (TLS verified against a
+// pinned Amazon Root CA 1), so http:// and malformed URLs must be rejected.
+// ---------------------------------------------------------------------------
+void test_url_validation_https_only(void) {
+    TEST_ASSERT_TRUE(webhook_url_valid("https://api.example.com/api/partner/v1/sessions:batchPush"));
+    TEST_ASSERT_FALSE(webhook_url_valid("http://api.example.com/sessions"));
+    TEST_ASSERT_FALSE(webhook_url_valid("https://"));          // no host
+    TEST_ASSERT_FALSE(webhook_url_valid(""));
+    TEST_ASSERT_FALSE(webhook_url_valid(NULL));
+    // Too long (> WEBHOOK_URL_MAX) is rejected
+    char longurl[WEBHOOK_URL_MAX + 16];
+    strcpy(longurl, "https://");
+    memset(longurl + 8, 'a', sizeof(longurl) - 8 - 1);
+    longurl[sizeof(longurl) - 1] = '\0';
+    TEST_ASSERT_FALSE(webhook_url_valid(longurl));
+}
+
 void test_template_render_contract(void) {
     WebhookSession s;
     memset(&s, 0, sizeof(s));
@@ -459,6 +477,7 @@ int runUnityTests(void) {
     RUN_TEST(test_template_custom_field_names);
     RUN_TEST(test_template_unknown_placeholder_kept);
     RUN_TEST(test_iso8601_format);
+    RUN_TEST(test_url_validation_https_only);
     return UNITY_END();
 }
 

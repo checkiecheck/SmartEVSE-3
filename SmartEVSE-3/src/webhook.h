@@ -40,7 +40,7 @@
 // is rendered from WebhookTemplate (placeholders, see webhook_core.h) and sent
 // with "Authorization: Bearer <WebhookToken>".
 extern uint8_t WebhookEnabled;                                // 0 = disabled (default), 1 = enabled
-extern char WebhookUrl[WEBHOOK_URL_MAX + 1];                  // full push endpoint (http:// or https://)
+extern char WebhookUrl[WEBHOOK_URL_MAX + 1];                  // full push endpoint (https:// only, TLS vs Amazon Root CA 1)
 extern char WebhookToken[WEBHOOK_TOKEN_MAX + 1];               // bearer token: auth header + {{token}} in the template
 extern char WebhookCustomerRef[WEBHOOK_REF_MAX + 1];          // {{customer_ref}} in the template
 extern char WebhookChargerId[WEBHOOK_REF_MAX + 1];            // {{charger_id}} in the template (empty = SE-<EVSE serial>)

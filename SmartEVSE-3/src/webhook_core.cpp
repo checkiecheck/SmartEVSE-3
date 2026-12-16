@@ -328,3 +328,13 @@ size_t webhook_render_template(char *buf, size_t buf_len, const char *tmpl,
     *o = '\0';
     return (size_t)(o - buf);
 }
+
+// Only https:// endpoints are accepted: the partner contract requires TLS with
+// the server certificate verified against a pinned root CA (Amazon Root CA 1,
+// see webhook.cpp). "https://" plus at least one host character, max URL length.
+bool webhook_url_valid(const char *url) {
+    if (!url) return false;
+    size_t len = strlen(url);
+    if (len <= 8 || len > WEBHOOK_URL_MAX) return false;
+    return strncmp(url, "https://", 8) == 0;
+}
