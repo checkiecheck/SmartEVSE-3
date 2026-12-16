@@ -138,7 +138,7 @@ static int webhookHttpPost(const char *url, const uint8_t *payload, size_t paylo
         http.addHeader("Idempotency-Key", idempotencyKey);
         http.addHeader("X-Request-ID", idempotencyKey);
     }
-    int code = http.POST(payload, payload_len);
+    int code = http.POST((uint8_t *)payload, payload_len);
     http.end();
     return code;
 }
