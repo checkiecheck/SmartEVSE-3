@@ -37,8 +37,14 @@ jobs:
         id: tests
         continue-on-error: true
         run: |
-          pio test -d SmartEVSE-3 -e native -v 2>&1 | tee test.log
-          echo "exit=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          if [ -d SmartEVSE-3/test/test_webhook ] && grep -q '^\[env:native\]' SmartEVSE-3/platformio.ini; then
+            pio test -d SmartEVSE-3 -e native -v 2>&1 | tee test.log
+            echo "exit=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "no native webhook tests on this branch, skipping"
+            touch test.log
+            echo "exit=0" >> "$GITHUB_OUTPUT"
+          fi
       - name: Surface test errors as annotations
         run: |
           # Publish the first error lines as workflow annotations, so the
