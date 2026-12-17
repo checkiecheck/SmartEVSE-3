@@ -1305,6 +1305,8 @@ void read_settings() {
         WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
         strncpy(WebhookTemplate, preferences.getString("WebhookTemplate", WEBHOOK_DEFAULT_TEMPLATE).c_str(), sizeof(WebhookTemplate) - 1);
         WebhookTemplate[sizeof(WebhookTemplate) - 1] = '\0';
+        strncpy(WebhookCA, preferences.getString("WebhookCA", "").c_str(), sizeof(WebhookCA) - 1);
+        WebhookCA[sizeof(WebhookCA) - 1] = '\0';
 
         preferences.end();                                  
 
@@ -1388,6 +1390,7 @@ void write_settings(void) {
     PREFS_PUT_STRING_IF_CHANGED("WebhookCustomerRef", WebhookCustomerRef);
     PREFS_PUT_STRING_IF_CHANGED("WebhookChargerId", WebhookChargerId);
     PREFS_PUT_STRING_IF_CHANGED("WebhookTemplate", WebhookTemplate);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookCA", WebhookCA);
 
     _LOG_I("settings saved\n");
 
@@ -1710,6 +1713,8 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         doc["webhook"]["charger_id"] = WebhookChargerId;
         doc["webhook"]["template"] = WebhookTemplate;
         doc["webhook"]["queue"] = (unsigned)webhookQueued();
+        doc["webhook"]["ca_set"] = WebhookCA[0] != '\0';
+        doc["webhook"]["meter_ok"] = (EVMeter.Type != 0);
 
 
         doc["home_battery"]["current"] = homeBatteryCurrent;
@@ -2113,9 +2118,13 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                 if(request->hasParam("webhook_enabled")) {
                     int enable = request->getParam("webhook_enabled")->value().toInt();
                     if (enable >= 0 && enable <= 1) {                               //boundary check
-                        WebhookEnabled = enable;
-                        shadowPrefs.markUChar("WebhookEnabled", &WebhookEnabled);
-                        doc["webhook_enabled"] = WebhookEnabled;
+                        if (enable == 1 && EVMeter.Type == 0) {
+                            doc["webhook_enabled"] = "EV meter (MID/Modbus) not configured; the webhook needs meter_start_wh/meter_end_wh";
+                        } else {
+                            WebhookEnabled = enable;
+                            shadowPrefs.markUChar("WebhookEnabled", &WebhookEnabled);
+                            doc["webhook_enabled"] = WebhookEnabled;
+                        }
                     } else {
                         doc["webhook_enabled"] = "Value not allowed!";
                     }
@@ -2182,6 +2191,24 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                         doc["webhook_template"] = "ok";
                     } else {
                         doc["webhook_template"] = "Template too long (max 1024 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_ca")) {
+                    String ca = request->getParam("webhook_ca")->value();
+                    if (ca.length() == 0) {
+                        // empty = unchanged (same pattern as the token field)
+                    } else if (ca == "default") {
+                        WebhookCA[0] = '\0';      // fall back to the embedded Amazon Root CA 1
+                        shadowPrefs.markString("WebhookCA", &WebhookCA);
+                        doc["webhook_ca_set"] = false;
+                    } else if (ca.length() < sizeof(WebhookCA) && webhook_ca_valid(ca.c_str())) {
+                        strncpy(WebhookCA, ca.c_str(), sizeof(WebhookCA) - 1);
+                        WebhookCA[sizeof(WebhookCA) - 1] = '\0';
+                        shadowPrefs.markString("WebhookCA", &WebhookCA);
+                        doc["webhook_ca_set"] = true;
+                    } else {
+                        doc["webhook_ca"] = "Invalid CA certificate (PEM expected, max 3800 chars)";
                     }
                 }
             }

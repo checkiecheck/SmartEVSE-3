@@ -45,6 +45,7 @@ extern char WebhookToken[WEBHOOK_TOKEN_MAX + 1];               // bearer token: 
 extern char WebhookCustomerRef[WEBHOOK_REF_MAX + 1];          // {{customer_ref}} in the template
 extern char WebhookChargerId[WEBHOOK_REF_MAX + 1];            // {{charger_id}} in the template (empty = SE-<EVSE serial>)
 extern char WebhookTemplate[WEBHOOK_TEMPLATE_MAX + 1];        // JSON template with {{placeholders}} (empty = default)
+extern char WebhookCA[WEBHOOK_CA_MAX + 1];                    // custom root CA (PEM) for TLS; empty = embedded Amazon Root CA 1
 
 // Call once from setup(), after LittleFS.begin()
 extern void webhookInit(void);

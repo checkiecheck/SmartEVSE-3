@@ -51,6 +51,12 @@
 // written as {{name}}; see webhook_render_template() for the supported names.
 #define WEBHOOK_TEMPLATE_MAX 1024
 
+// Optional custom root CA (PEM) for the push endpoint, stored in NVS as a string.
+// Empty = use the embedded Amazon Root CA 1 (WEBHOOK_ROOT_CA in webhook.cpp).
+// 3800 bytes stays below the 4000-byte NVS single-value limit and fits one or
+// two root certificates (NOT a full CA bundle; use a single root per partner).
+#define WEBHOOK_CA_MAX      3800
+
 // Default template: the partner batch-push schema. Prefilled in the web UI,
 // so a partner with different field names only has to edit the template.
 #define WEBHOOK_DEFAULT_TEMPLATE \
@@ -161,6 +167,10 @@ uint32_t webhook_backoff_seconds(uint8_t attempts);
 // contract requires TLS, verified on the ESP32 against a pinned root CA, see
 // webhook.cpp). Empty/NULL/too-long/non-https URLs are rejected.
 bool webhook_url_valid(const char *url);
+
+// A custom root CA must be PEM ("-----BEGIN/END CERTIFICATE-----") and fit in
+// an NVS string value (WEBHOOK_CA_MAX).
+bool webhook_ca_valid(const char *pem);
 
 // Format an epoch value as an ISO 8601 UTC timestamp ("2026-05-01T08:00:00Z").
 // Returns the number of bytes written (excluding NUL), or the number of bytes

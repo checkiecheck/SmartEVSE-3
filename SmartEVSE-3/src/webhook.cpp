@@ -87,6 +87,7 @@ char WebhookToken[WEBHOOK_TOKEN_MAX + 1] = "";
 char WebhookCustomerRef[WEBHOOK_REF_MAX + 1] = "";
 char WebhookChargerId[WEBHOOK_REF_MAX + 1] = "";
 char WebhookTemplate[WEBHOOK_TEMPLATE_MAX + 1] = WEBHOOK_DEFAULT_TEMPLATE;
+char WebhookCA[WEBHOOK_CA_MAX + 1] = "";                      // empty = embedded Amazon Root CA 1
 
 #define WEBHOOK_QUEUE_FILE      "/webhook_queue.txt"
 #define WEBHOOK_HTTP_TIMEOUT_MS 5000
@@ -151,7 +152,7 @@ void webhookResetQueue(void) {
 static int webhookHttpPost(const char *url, const uint8_t *payload, size_t payload_len,
                            const char *authToken, const char *idempotencyKey) {
     static WiFiClientSecure tlsClient;   // pinned root CA: TLS-verificatie tegen Amazon Root CA 1
-    tlsClient.setCACert(WEBHOOK_ROOT_CA);
+    tlsClient.setCACert(WebhookCA[0] ? WebhookCA : WEBHOOK_ROOT_CA);   // custom CA from config, else pinned Amazon Root CA 1
     HTTPClient http;
     if (!http.begin(tlsClient, url)) return -1;
     http.setTimeout(WEBHOOK_HTTP_TIMEOUT_MS);
@@ -181,7 +182,7 @@ static void webhookTask(void *parameter) {
         xSemaphoreTake(webhookWake, pdMS_TO_TICKS(1000));
 
         for (;;) {
-            // Contract: geldige NTP-tijdsync vóór verzending (ISO-8601 timestamps)
+            // Contract: geldige NTP-tijdsync v󳲠verzending (ISO-8601 timestamps)
             if (!WebhookEnabled || !WebhookUrl[0] || !WebhookToken[0] || !LocalTimeSet) break;
 
             const char *tmpl = WebhookTemplate[0] ? WebhookTemplate : WEBHOOK_DEFAULT_TEMPLATE;
@@ -259,6 +260,18 @@ void webhookService(void) {
     // Only track sessions once the clock is synced, so start_time/end_time are
     // real epoch values (the same requirement OCPP transactions have).
     if (!LocalTimeSet) return;
+
+    // The contract requires MID meter readings (meter_start_wh/meter_end_wh).
+    // Without an EV meter (Modbus, EVMeter.Type == 0) no energy can be measured
+    // and sessions would be dropped by the 0 kWh filter: skip tracking, warn once.
+    if (WebhookEnabled && EVMeter.Type == 0) {
+        static bool warned_no_meter = false;
+        if (!warned_no_meter) {
+            warned_no_meter = true;
+            _LOG_A("Webhook: enabled but no EV meter (MID/Modbus) configured; sessions are not tracked\n");
+        }
+        return;
+    }
 
     uint32_t now = (uint32_t)time(NULL);
 

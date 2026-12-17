@@ -268,6 +268,12 @@
                 <textarea id="webhook-template" rows="6" style="width:100%;font-family:monospace;font-size:12px" spellcheck="false"></textarea>
               </label>
             </div>
+            <div class="fields" style="margin-top:8px;align-items:flex-end">
+              <label class="f" style="flex:1;min-width:220px" title="Optional custom root CA (PEM) to verify the push endpoint TLS certificate. Empty = unchanged; enter 'default' to restore the embedded Amazon Root CA 1">Custom root CA (PEM, optional)
+                <textarea id="webhook-ca" rows="4" spellcheck="false" placeholder="unchanged"></textarea>
+              </label>
+            </div>
+            <div id="webhook-meter-warning" class="err" style="display:none;margin-top:8px;font-size:13px">No EV meter (MID/Modbus) configured: the webhook needs meter_start_wh/meter_end_wh, so sessions cannot be measured.</div>
             <div class="actions" style="margin-top:10px"><button class="btn pri" id="webhook-save">Save Webhook</button></div>
           </div>
         </details>
@@ -586,7 +592,10 @@ function render() {
       $("webhook-customer-ref").value = d.webhook.customer_ref || "";
       $("webhook-charger-id").value = d.webhook.charger_id || "";
       $("webhook-template").value = d.webhook.template || "";
+      $("webhook-ca").value = "";
+      $("webhook-ca").placeholder = d.webhook.ca_set ? "unchanged (custom CA set)" : "unchanged (embedded Amazon Root CA 1)";
     }
+    $("webhook-meter-warning").style.display = (wen && d.webhook.meter_ok === false) ? "" : "none";
   }
 
   if (d.ocpp) {
@@ -708,6 +717,7 @@ $("webhook-save").onclick = function () {
     webhook_customer_ref: $("webhook-customer-ref").value,
     webhook_charger_id: $("webhook-charger-id").value,
     webhook_template: $("webhook-template").value,
+    webhook_ca: $("webhook-ca").value,   // empty = unchanged, "default" = embedded Amazon Root CA 1
     webhook_enabled: $("webhook-enable").checked ? "1" : "0"
   });
   const tok = $("webhook-token").value;

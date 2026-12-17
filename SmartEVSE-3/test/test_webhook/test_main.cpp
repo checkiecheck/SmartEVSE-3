@@ -387,6 +387,17 @@ void test_url_validation_https_only(void) {
     TEST_ASSERT_FALSE(webhook_url_valid(longurl));
 }
 
+// ---------------------------------------------------------------------------
+// Custom root CA validation: PEM markers required, NVS string limit respected.
+// ---------------------------------------------------------------------------
+void test_ca_validation(void) {
+    TEST_ASSERT_TRUE(webhook_ca_valid("-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIT\n-----END CERTIFICATE-----\n"));
+    TEST_ASSERT_FALSE(webhook_ca_valid(""));
+    TEST_ASSERT_FALSE(webhook_ca_valid(NULL));
+    TEST_ASSERT_FALSE(webhook_ca_valid("not a pem"));
+    TEST_ASSERT_FALSE(webhook_ca_valid("-----BEGIN CERTIFICATE-----\n"));   // no END marker
+}
+
 void test_template_render_contract(void) {
     WebhookSession s;
     memset(&s, 0, sizeof(s));
@@ -478,6 +489,7 @@ int runUnityTests(void) {
     RUN_TEST(test_template_unknown_placeholder_kept);
     RUN_TEST(test_iso8601_format);
     RUN_TEST(test_url_validation_https_only);
+    RUN_TEST(test_ca_validation);
     return UNITY_END();
 }
 

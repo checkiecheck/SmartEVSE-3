@@ -33,7 +33,7 @@ Idempotency-Key: <session_id>
 X-Request-ID: <session_id>
 ```
 
-De token wordt dus als header meegestuurd, en is además beschikbaar als
+De token wordt dus als header meegestuurd, en is adem᳠beschikbaar als
 `{{token}}` in de payload-template, zodat de partner API hem ook als
 identificatieveld (ID) kan gebruiken. Er is geen OAuth-flow: bij 401/403 wordt
 de sessie met backoff opnieuw geprobeerd (het token is statische config).
@@ -44,10 +44,14 @@ Het contract vereist **HTTPS** (AWS ACM-certificaat). Daarom:
 
 - `webhook_url` accepteert alleen `https://`-URL's (`webhook_url_valid()` in de
   core; `http://` wordt geweigerd in de settings-API en web UI).
-- Elke verbinding verifieert het servercertificaat tegen de gepinde
+- Standaard verifieert elke verbinding het servercertificaat tegen de gepinde
   **Amazon Root CA 1** (`WEBHOOK_ROOT_CA` in `webhook.cpp`,
   `WiFiClientSecure::setCACert`). Er is dus geen "insecure" fallback.
-- Vóór de eerste verzending wacht de zend-taak op een geldige **NTP-tijdsync**
+- Voor andere partijen (niet-AWS) kan een **custom root CA (PEM)** worden
+  ingesteld via `webhook_ca` (max 3800 chars, NVS-opslag). Leeg = de embedded
+  Amazon Root CA 1; de tekst `default` wist de custom CA. De settings-API
+  retourneert alleen `ca_set` (true/false), nooit het cert zelf.
+- V󳲠de eerste verzending wacht de zend-taak op een geldige **NTP-tijdsync**
   (`LocalTimeSet`), zodat `session_start`/`session_end` als ISO-8601 UTC
   (bijv. `2026-05-01T08:00:00Z`) kloppen. Dit geldt ook voor sessies die na een
   reboot uit de queue worden hersteld.
@@ -76,7 +80,7 @@ Beschikbare placeholders:
 
 Onbekende placeholders (typo's) worden letterlijk overgenomen. Let op: `{{kwh}}`
 en de meter-velden zijn getallen en horen in de template zonder aanhalingstekens
-te staan; tekstvelden juist mét aanhalingstekens. Een leeg template-veld gebruikt
+te staan; tekstvelden juist m鴠aanhalingstekens. Een leeg template-veld gebruikt
 het standaard schema.
 
 - `session_id` is stabiel over alle retry-pogingen heen; de ontvangende API kan
@@ -98,10 +102,18 @@ is de session_id identiek, zodat de ontvanger kan dedupliceren.
 | `webhook_customer_ref` | 64 | `{{customer_ref}}`: de klant waar deze lader bij hoort |
 | `webhook_charger_id` | 64 | `{{charger_id}}`; leeg = `SE-<EVSE-serienummer>` |
 | `webhook_template` | 1024 | JSON-template met placeholders; leeg = standaard schema |
+| `webhook_ca` | 3800 | optionele custom root CA (PEM) voor TLS; leeg = embedded Amazon Root CA 1, `default` = wissen |
 
 In de webinterface worden de configvelden alleen getoond als de webhook
 aanstaat. Een leeg token-veld betekent "unchanged": het bestaande token blijft
-staan. De statuspagina toont `token_set` (true/false) in plaats van het token zelf.
+staan. De statuspagina toont `token_set` en `ca_set` (true/false) in plaats van
+de geheime waarden zelf.
+
+**Meter-verplichting:** de webhook heeft een EV-meter (MID/Modbus,
+`EVMeter.Type != 0`) nodig voor `meter_start_wh`/`meter_end_wh`. Zonder meter
+wordt `webhook_enabled=1` geweigerd in de settings-API, toont de status
+`meter_ok=false` (met waarschuwing in de web UI), en worden sessies niet
+getrackt.
 
 ## Foutafhandeling en persistentie
 

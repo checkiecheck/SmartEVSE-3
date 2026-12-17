@@ -338,3 +338,14 @@ bool webhook_url_valid(const char *url) {
     if (len <= 8 || len > WEBHOOK_URL_MAX) return false;
     return strncmp(url, "https://", 8) == 0;
 }
+
+// A custom root CA must be PEM (one or a few root certificates) and fit in an
+// NVS string value: WEBHOOK_CA_MAX stays below the 4000-byte NVS limit.
+bool webhook_ca_valid(const char *pem) {
+    if (!pem) return false;
+    size_t len = strlen(pem);
+    if (len == 0 || len > WEBHOOK_CA_MAX) return false;
+    return strstr(pem, "-----BEGIN CERTIFICATE-----") != NULL &&
+           strstr(pem, "-----END CERTIFICATE-----") != NULL;
+}
+
