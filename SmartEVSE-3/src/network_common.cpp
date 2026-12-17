@@ -1801,6 +1801,9 @@ static void fn_http_server(struct mg_connection *c, int ev, void *ev_data) {
             }
 #ifndef SENSORBOX_VERSION
             DeleteAllRFID();                                      // All RFID UIDs
+            extern void webhookResetQueue(void);                  // Pending webhook sessions (LittleFS)
+            webhookResetQueue();
+
 #endif            
             shouldReboot = true;
             mg_http_reply(c, 200, "Content-Type: text/plain\r\n", "Erasing settings, rebooting");
