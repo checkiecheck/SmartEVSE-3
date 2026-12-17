@@ -83,7 +83,7 @@ jobs:
           # Fails when RAM or Flash usage exceeds 99%, so a regression that
           # pushes the firmware over the memory budget is caught in CI.
           python3 - <<'EOF'
-          import re, sys
+          import os, re, sys
           log = open('build.log').read()
           failed = False
           for metric in ('RAM', 'Flash'):
@@ -91,6 +91,12 @@ jobs:
               if m:
                   pct = float(m.group(1))
                   print(f'{metric}: {pct}%')
+                  # always publish the exact usage as an annotation + step summary
+                  print(f'::notice::{metric} usage: {pct}% of budget')
+                  summary = os.environ.get('GITHUB_STEP_SUMMARY')
+                  if summary:
+                      with open(summary, 'a') as f:
+                          f.write(f'- {metric}: **{pct}%** of budget (limit 99%)\n')
                   if pct > 99.0:
                       print(f'ERROR: {metric} usage exceeds the 99% budget')
                       failed = True
