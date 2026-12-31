@@ -49,6 +49,7 @@ char RequiredEVCCID[32] = "";                                               // R
 #include "OneWireESP32.h"
 #include "modbus.h"
 #include "meter.h"
+#include "webhook.h"
 
 //OCPP includes
 #include <MicroOcpp.h>
@@ -878,7 +879,7 @@ void SetupMQTTClient() {
     MQTTclient.announce("WiFi RSSI",  "sensor",
         ", \"entity_category\":\"diagnostic\", \"device_class\":\"signal_strength\", \"unit_of_measurement\":\"dBm\", \"state_class\":\"measurement\"");
     MQTTclient.announce("ESP Temp",   "sensor",
-        ", \"entity_category\":\"diagnostic\", \"device_class\":\"temperature\", \"unit_of_measurement\":\"°C\", \"state_class\":\"measurement\"");
+        ", \"entity_category\":\"diagnostic\", \"device_class\":\"temperature\", \"unit_of_measurement\":\"�C\", \"state_class\":\"measurement\"");
     MQTTclient.announce("ESP Uptime", "sensor",
         ", \"entity_category\":\"diagnostic\", \"device_class\":\"duration\", \"unit_of_measurement\":\"s\", \"state_class\":\"measurement\", \"entity_registry_enabled_default\":\"False\"");
 
@@ -1293,6 +1294,19 @@ void read_settings() {
         maxTemp = preferences.getUShort("maxTemp", MAX_TEMPERATURE);
         LedMode = preferences.getUChar("LedMode", 0);
         OcppMode = preferences.getUChar("OcppMode", OCPP_MODE);
+        WebhookEnabled = preferences.getUChar("WebhookEnabled", WEBHOOK_ENABLED_DEFAULT);
+        strncpy(WebhookUrl, preferences.getString("WebhookUrl", "").c_str(), sizeof(WebhookUrl) - 1);
+        WebhookUrl[sizeof(WebhookUrl) - 1] = '\0';
+        strncpy(WebhookToken, preferences.getString("WebhookToken", "").c_str(), sizeof(WebhookToken) - 1);
+        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
+        strncpy(WebhookCustomerRef, preferences.getString("WebhookCustomerRef", "").c_str(), sizeof(WebhookCustomerRef) - 1);
+        WebhookCustomerRef[sizeof(WebhookCustomerRef) - 1] = '\0';
+        strncpy(WebhookChargerId, preferences.getString("WebhookChargerId", "").c_str(), sizeof(WebhookChargerId) - 1);
+        WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
+        strncpy(WebhookTemplate, preferences.getString("WebhookTemplate", WEBHOOK_DEFAULT_TEMPLATE).c_str(), sizeof(WebhookTemplate) - 1);
+        WebhookTemplate[sizeof(WebhookTemplate) - 1] = '\0';
+        strncpy(WebhookCA, preferences.getString("WebhookCA", "").c_str(), sizeof(WebhookCA) - 1);
+        WebhookCA[sizeof(WebhookCA) - 1] = '\0';
 
         preferences.end();                                  
 
@@ -1370,6 +1384,13 @@ void write_settings(void) {
     PREFS_PUT_BOOL_IF_CHANGED("MQTTSmartServer", MQTTSmartServer);
     PREFS_PUT_UCHAR_IF_CHANGED("LedMode", LedMode);
     PREFS_PUT_UCHAR_IF_CHANGED("OcppMode", OcppMode);
+    PREFS_PUT_UCHAR_IF_CHANGED("WebhookEnabled", WebhookEnabled);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookUrl", WebhookUrl);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookToken", WebhookToken);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookCustomerRef", WebhookCustomerRef);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookChargerId", WebhookChargerId);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookTemplate", WebhookTemplate);
+    PREFS_PUT_STRING_IF_CHANGED("WebhookCA", WebhookCA);
 
     _LOG_I("settings saved\n");
 
@@ -1685,6 +1706,17 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         } else {
             doc["ocpp"]["status"] = "Disconnected";
         }
+        doc["webhook"]["enabled"] = (bool)WebhookEnabled;
+        doc["webhook"]["url"] = WebhookUrl;
+        doc["webhook"]["token_set"] = WebhookToken[0] != '\0';
+        doc["webhook"]["customer_ref"] = WebhookCustomerRef;
+        doc["webhook"]["charger_id"] = WebhookChargerId;
+        doc["webhook"]["template"] = WebhookTemplate;
+        doc["webhook"]["queue"] = (unsigned)webhookQueued();
+        doc["webhook"]["ca_set"] = WebhookCA[0] != '\0';
+        doc["webhook"]["meter_ok"] = (EVMeter.Type != 0);
+        doc["webhook"]["test_result"] = webhookTestPushResult();
+
 
         doc["home_battery"]["current"] = homeBatteryCurrent;
         doc["home_battery"]["last_update"] = homeBatteryLastUpdate;
@@ -2081,6 +2113,117 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
                 MicroOcpp::configuration_save();
             }
         }
+        if(request->hasParam("webhook_update")) {
+            if (request->getParam("webhook_update")->value().toInt() == 1) {
+
+                if(request->hasParam("webhook_enabled")) {
+                    int enable = request->getParam("webhook_enabled")->value().toInt();
+                    if (enable >= 0 && enable <= 1) {                               //boundary check
+                        if (enable == 1 && EVMeter.Type == 0) {
+                            doc["webhook_enabled"] = "EV meter (MID/Modbus) not configured; the webhook needs meter_start_wh/meter_end_wh";
+                        } else {
+                            WebhookEnabled = enable;
+                            shadowPrefs.markUChar("WebhookEnabled", &WebhookEnabled);
+                            doc["webhook_enabled"] = WebhookEnabled;
+                        }
+                    } else {
+                        doc["webhook_enabled"] = "Value not allowed!";
+                    }
+                }
+
+                if(request->hasParam("webhook_url")) {
+                    String url = request->getParam("webhook_url")->value();
+                    url.trim();
+                    if (url.length() < sizeof(WebhookUrl) && (url.length() == 0 ||
+                        webhook_url_valid(url.c_str()))) {
+                        strncpy(WebhookUrl, url.c_str(), sizeof(WebhookUrl));
+                        WebhookUrl[sizeof(WebhookUrl) - 1] = '\0';
+                        shadowPrefs.markString("WebhookUrl", &WebhookUrl);
+                        doc["webhook_url"] = WebhookUrl;
+                    } else {
+                        doc["webhook_url"] = "URL too long or invalid (https:// only, TLS verified against Amazon Root CA 1)";
+                    }
+                }
+
+                if(request->hasParam("webhook_token")) {
+                    String token = request->getParam("webhook_token")->value();
+                    if (token.length() < sizeof(WebhookToken)) {
+                        strncpy(WebhookToken, token.c_str(), sizeof(WebhookToken));
+                        WebhookToken[sizeof(WebhookToken) - 1] = '\0';
+                        shadowPrefs.markString("WebhookToken", &WebhookToken);
+                        doc["webhook_token_set"] = (bool)(WebhookToken[0] != '\0');
+                    } else {
+                        doc["webhook_token"] = "Token too long (max 128 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_customer_ref")) {
+                    String ref = request->getParam("webhook_customer_ref")->value();
+                    ref.trim();
+                    if (ref.length() < sizeof(WebhookCustomerRef)) {
+                        strncpy(WebhookCustomerRef, ref.c_str(), sizeof(WebhookCustomerRef));
+                        WebhookCustomerRef[sizeof(WebhookCustomerRef) - 1] = '\0';
+                        shadowPrefs.markString("WebhookCustomerRef", &WebhookCustomerRef);
+                        doc["webhook_customer_ref"] = WebhookCustomerRef;
+                    } else {
+                        doc["webhook_customer_ref"] = "Partner customer ref too long (max 64 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_charger_id")) {
+                    String charger = request->getParam("webhook_charger_id")->value();
+                    charger.trim();
+                    if (charger.length() < sizeof(WebhookChargerId)) {
+                        strncpy(WebhookChargerId, charger.c_str(), sizeof(WebhookChargerId));
+                        WebhookChargerId[sizeof(WebhookChargerId) - 1] = '\0';
+                        shadowPrefs.markString("WebhookChargerId", &WebhookChargerId);
+                        doc["webhook_charger_id"] = WebhookChargerId;
+                    } else {
+                        doc["webhook_charger_id"] = "External charger ID too long (max 64 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_template")) {
+                    String tmpl = request->getParam("webhook_template")->value();
+                    if (tmpl.length() < sizeof(WebhookTemplate)) {
+                        strncpy(WebhookTemplate, tmpl.c_str(), sizeof(WebhookTemplate));
+                        WebhookTemplate[sizeof(WebhookTemplate) - 1] = '\0';
+                        shadowPrefs.markString("WebhookTemplate", &WebhookTemplate);
+                        doc["webhook_template"] = "ok";
+                    } else {
+                        doc["webhook_template"] = "Template too long (max 1024 chars)";
+                    }
+                }
+
+                if(request->hasParam("webhook_ca")) {
+                    String ca = request->getParam("webhook_ca")->value();
+                    if (ca.length() == 0) {
+                        // empty = unchanged (same pattern as the token field)
+                    } else if (ca == "default") {
+                        WebhookCA[0] = '\0';      // fall back to the embedded Amazon Root CA 1
+                        shadowPrefs.markString("WebhookCA", &WebhookCA);
+                        doc["webhook_ca_set"] = false;
+                    } else if (ca.length() < sizeof(WebhookCA) && webhook_ca_valid(ca.c_str())) {
+                        strncpy(WebhookCA, ca.c_str(), sizeof(WebhookCA) - 1);
+                        WebhookCA[sizeof(WebhookCA) - 1] = '\0';
+                        shadowPrefs.markString("WebhookCA", &WebhookCA);
+                        doc["webhook_ca_set"] = true;
+                    } else {
+                        doc["webhook_ca"] = "Invalid CA certificate (PEM expected, max 3800 chars)";
+                    }
+                }
+            }
+        }
+        if(request->hasParam("webhook_test")) {
+            if (request->getParam("webhook_test")->value().toInt() == 1) {
+                // One-shot test push; runs in the webhook sender task (async),
+                // the result shows up in the GET status as webhook.test_result
+                int rc = webhookTestPushRequest();
+                if (rc == 0) doc["webhook_test"] = "started (result appears in the webhook status)";
+                else doc["webhook_test"] = "webhook disabled or URL/token not configured";
+            }
+        }
+
 
         mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                      "Transfer-Encoding: chunked\r\n\r\n");
@@ -3046,7 +3189,7 @@ void setup() {
     pinMode(PIN_SSR2, OUTPUT);              // SSR2 output
     pinMode(PIN_RCM_FAULT, INPUT_PULLUP);   
 
-    // LCD pins (14, 25, 26, 33) are NOT configured yet — they are shared with
+    // LCD pins (14, 25, 26, 33) are NOT configured yet  they are shared with
     // the CH390D Ethernet add-on board. Probe for CH390D first, then set up
     // the appropriate SPI device (Ethernet or LCD).
     pinMode(PIN_LCD_RST, INPUT);           // LCD reset now INT pin
@@ -3079,7 +3222,7 @@ void setup() {
     _LOG_A("SmartEVSE v3 powerup\n");
 
     // Probe for CH390D Ethernet add-on board.
-    // Must run before any LCD pin setup — the shared SPI pins (14, 25, 26, 33)
+    // Must run before any LCD pin setup  the shared SPI pins (14, 25, 26, 33)
     // must be free for the IDF SPI driver to claim via the GPIO matrix.
     if (ch390_detect()) {
         _LOG_A("CH390D Ethernet detected\n");
@@ -3087,7 +3230,7 @@ void setup() {
         // Ethernet+LCD board has a CH32V003 that controlls A0/RST/backlight/buttons
         etherlcd_init();
     } else {
-        // No Ethernet add-on — configure shared pins for LCD use
+        // No Ethernet add-on  configure shared pins for LCD use
         pinMode(PIN_LCD_RST, OUTPUT);           // LCD reset (GPIO 5)
         pinMode(PIN_LCD_LED, OUTPUT);           // LCD backlight (GPIO 14)
         digitalWrite(PIN_LCD_LED, HIGH);        // LCD Backlight ON
@@ -3193,6 +3336,9 @@ void setup() {
     if(!LittleFS.begin(true)) {
         _LOG_A("LittleFS Mount Failed\n");
     }
+    // Load the persisted webhook queue and start the (non-blocking) webhook sender task
+    webhookInit();
+
         
     getButtonState();
 /*     * @param Buttons: < o >
@@ -3423,6 +3569,10 @@ void loop() {
         // check if settings need to be written
         // and only write when enough time has passed
         shadowPrefs.loop();
+        // Track charging sessions (plug-to-plug) and wake the webhook sender task.
+        // Runs here in the non time-critical section, never in the load balancing loops.
+        webhookService();
+
 
          // a reboot is requested, but we kindly wait until EV is not charging
         static uint8_t RebootDelay = 5;      
